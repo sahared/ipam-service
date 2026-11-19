@@ -1,5 +1,6 @@
 package com.sahared.ipam.pool;
 
+import com.sahared.ipam.utilization.PoolUtilization;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -11,9 +12,14 @@ public record PoolResponse(
         long version,
         int cooldownSeconds,
         Instant createdAt,
-        Instant updatedAt) {
+        Instant updatedAt,
+        UtilizationView utilization) {
 
     public static PoolResponse from(Pool pool) {
+        return from(pool, null);
+    }
+
+    public static PoolResponse from(Pool pool, PoolUtilization utilization) {
         return new PoolResponse(
                 pool.id(),
                 pool.parentId(),
@@ -22,6 +28,30 @@ public record PoolResponse(
                 pool.version(),
                 pool.cooldownSeconds(),
                 pool.createdAt(),
-                pool.updatedAt());
+                pool.updatedAt(),
+                utilization == null ? null : UtilizationView.from(utilization));
+    }
+
+    public record UtilizationView(
+            long poolAddressCount,
+            long allocatedAddressCount,
+            long freeAddressCount,
+            double utilizationPercent,
+            long largestFreeBlockAddresses,
+            Integer largestFreeBlockPrefixLength,
+            String largestFreeBlockCidr,
+            double fragmentationIndex) {
+
+        public static UtilizationView from(PoolUtilization u) {
+            return new UtilizationView(
+                    u.poolAddressCount(),
+                    u.allocatedAddressCount(),
+                    u.freeAddressCount(),
+                    u.utilizationPercent(),
+                    u.largestFreeBlockAddresses(),
+                    u.largestFreeBlockPrefixLength(),
+                    u.largestFreeBlockCidr(),
+                    u.fragmentationIndex());
+        }
     }
 }

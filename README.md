@@ -4,7 +4,7 @@ Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 sub
 
 Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate by size or CIDR, strong consistency) — not a claim about AWS internal fabric IPAM.
 
-**Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable allocation locks (default **advisory**) · AWS CDK stretch only.
+**Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable allocation locks (default **advisory**) · Micrometer + Prometheus · AWS CDK stretch only.
 
 ## What’s in this repo
 
@@ -13,15 +13,16 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | IPv4 CIDR math (`com.sahared.ipam.cidr`) | Week 1 — shipped |
 | Spring Boot + Flyway + pools + allocate-by-CIDR + GiST EXCLUDE | Week 2 — shipped |
 | Allocate-by-size (first-fit), release + cooldown, idempotency, free-blocks | Week 3 — shipped |
-| Pluggable locking strategies + concurrency stress + benchmark | Week 4 — this PR |
-| Buddy allocator, metrics/Grafana, optional CDK | Later |
+| Pluggable locking strategies + concurrency stress + benchmark | Week 4 — shipped |
+| Audit log, utilization / fragmentation, Micrometer + Prometheus, compose demo | Week 5 — this PR |
+| Buddy allocator, optional CDK | Later |
 
 ## Requirements
 
 - JDK 21+
 - Maven 3.8+
 - PostgreSQL 16+ (app runtime)
-- Docker (for Testcontainers integration tests)
+- Docker (for Testcontainers integration tests; also for compose demo)
 
 ## Configuration
 
@@ -35,7 +36,7 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | `IPAM_LOCKING_STRATEGY` | `advisory` | `advisory` \| `pessimistic` \| `optimistic` |
 | `IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES` | `64` | Cap on GiST-conflict retries (optimistic only) |
 
-Mutating endpoints (`POST`, `DELETE`) require header `X-API-Key`. `GET` is open for local demo convenience.
+Mutating endpoints (`POST`, `DELETE`) require header `X-API-Key`. `GET` is open for local demo convenience. Actuator (`/actuator/*`) is open for scrape.
 
 ### Locking strategies
 
@@ -47,16 +48,20 @@ GiST `EXCLUDE … inet_ops WITH &&` is always on. The pluggable strategy only co
 | **pessimistic** | `SELECT … FROM pool WHERE id=? FOR UPDATE` | Simple demos |
 | **optimistic** | No pre-lock; on `23P01` savepoint-rollback, recompute next first-fit, retry | Many cold pools / low contention |
 
-```bash
-# production-shaped default
-IPAM_LOCKING_STRATEGY=advisory mvn spring-boot:run
-
-# compare alternatives
-IPAM_LOCKING_STRATEGY=pessimistic mvn spring-boot:run
-IPAM_LOCKING_STRATEGY=optimistic IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES=256 mvn spring-boot:run
-```
-
 Measured numbers: see [`docs/locking-benchmark.md`](docs/locking-benchmark.md).
+
+### Observability
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /actuator/prometheus` | Prometheus scrape (Micrometer) |
+| `GET /actuator/health` | Liveness |
+| `GET /v1/pools/{id}` | Pool + nested `utilization` |
+| `GET /v1/pools/{id}/utilization` | Utilization / fragmentation only |
+| `GET /v1/pools/{id}/audit` | Audit trail for the pool |
+| `GET /v1/allocations/{id}/audit` | Audit trail for one allocation |
+
+When pool utilization crosses **80%**, the service increments `ipam_pool_utilization_high_total` and logs `IPAM_UTILIZATION_ALERT`. Alert rule examples and the Grafana dashboard live in [`docs/observability.md`](docs/observability.md).
 
 ## Schema highlights
 
@@ -66,16 +71,31 @@ Flyway migrations under `src/main/resources/db/migration/`:
 2. `pool` — hierarchy (`parent_id`), `cidr`, `name`, `version`, `cooldown_seconds` (default 0), sibling GiST exclusion
 3. `allocation` — `EXCLUDE USING gist (pool_id WITH =, cidr inet_ops WITH &&) WHERE (status <> 'RELEASED')`
 4. Release cooldown + idempotency — statuses `ACTIVE` / `COOLING` / `RELEASED`, `released_at` / `reusable_after`, unique `(pool_id, idempotency_key)`
+5. `audit_event` — append-only `POOL_CREATED` / `ALLOCATION_CREATED` / `ALLOCATION_RELEASED` with actor, reason, ticket, detail
 
-`COOLING` rows still participate in the exclusion constraint until `reusable_after`, then flip to `RELEASED` on the next allocate (or free-blocks) for that pool.
+`COOLING` rows still participate in the exclusion constraint until `reusable_after`, then flip to `RELEASED` on the next allocate (or free-blocks / utilization) for that pool.
 
 ## Run the app
+
+### Local Maven + Postgres
 
 Start Postgres 16 with a database/user matching the env vars above, then:
 
 ```bash
 mvn spring-boot:run
 ```
+
+### Full observability stack
+
+```bash
+docker compose up --build
+```
+
+| Service | URL |
+| --- | --- |
+| IPAM | http://localhost:8080 |
+| Prometheus | http://localhost:9090 |
+| Grafana | http://localhost:3000 (admin / admin) — **IPAM Overview** dashboard |
 
 ### Example API calls
 
@@ -100,6 +120,12 @@ curl -sS -X POST http://localhost:8080/v1/pools/<pool-uuid>/allocations \
   -H "Idempotency-Key: leaf-2" \
   -d '{"prefixLength":26,"owner":"team-net","reason":"next free /26"}'
 
+# Utilization + fragmentation
+curl -sS "http://localhost:8080/v1/pools/<pool-uuid>/utilization"
+
+# Audit trail
+curl -sS "http://localhost:8080/v1/pools/<pool-uuid>/audit"
+
 # List free half-open ranges
 curl -sS "http://localhost:8080/v1/pools/<pool-uuid>/free-blocks"
 
@@ -109,6 +135,9 @@ curl -sS -X DELETE http://localhost:8080/v1/allocations/<allocation-uuid> \
 
 # Who owns an IP?
 curl -sS "http://localhost:8080/v1/allocations?ip=10.0.1.10"
+
+# Prometheus scrape
+curl -sS "http://localhost:8080/actuator/prometheus" | head
 ```
 
 Provide **exactly one** of `cidr` or `prefixLength` on allocate. Retries with the same `Idempotency-Key` return the original allocation (`200` replay vs `201` create).
@@ -126,14 +155,16 @@ mvn test
 ```
 
 - Unit + jqwik property tests for the CIDR library and first-fit gap walker
+- Unit tests for utilization / fragmentation math
 - Testcontainers PostgreSQL integration tests:
   - GiST exclusion rejects overlapping inserts
   - Allocate-by-CIDR and allocate-by-size
   - Release + per-pool cooldown
   - Idempotent retry
   - Free-blocks listing
-  - **Concurrency stress** — advisory/pessimistic: 50×200 allocate-by-size; optimistic: narrower fan-in (hot-pool cliff) — asserts unique CIDRs and SQL overlap count = 0
-  - **Benchmark harness** (`LockingBenchmarkTest`) — low vs higher contention timing; writes `target/locking-benchmark-results.md` (see [`docs/locking-benchmark.md`](docs/locking-benchmark.md))
+  - Audit writes + utilization enrichment + Prometheus scrape / 80% alert counter
+  - **Concurrency stress** — advisory/pessimistic: 50×200 allocate-by-size; optimistic: narrower fan-in — asserts unique CIDRs and SQL overlap count = 0
+  - **Benchmark harness** (`LockingBenchmarkTest`) — see [`docs/locking-benchmark.md`](docs/locking-benchmark.md)
 
 Stress / benchmark only:
 
@@ -164,4 +195,4 @@ Optional<Ipv4Cidr> next = FirstFitGapWalker.findFirstFit(
 
 ## Roadmap (later weeks)
 
-Buddy allocator, utilization / fragmentation metrics, Micrometer + Grafana, optional AWS CDK.
+Buddy allocator, optional AWS CDK (ECS + RDS).

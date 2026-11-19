@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: ipam-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["ipam:8080"]
+    # Alert when pool utilization gauge is >= 80
+    # Example PromQL (create in Grafana / Alertmanager):
+    #   ipam_pool_utilization_percent >= 80
+    #   increase(ipam_pool_utilization_high_total[5m]) > 0

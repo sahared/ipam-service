@@ -1,12 +1,16 @@
 package com.sahared.ipam.allocation;
 
+import com.sahared.ipam.audit.AuditEventType;
+import com.sahared.ipam.audit.AuditService;
 import com.sahared.ipam.cidr.FirstFitGapWalker;
 import com.sahared.ipam.cidr.Ipv4Address;
 import com.sahared.ipam.cidr.Ipv4Cidr;
 import com.sahared.ipam.locking.AllocationLockStrategy;
 import com.sahared.ipam.locking.OptimisticLockStrategy;
+import com.sahared.ipam.metrics.IpamMetrics;
 import com.sahared.ipam.pool.Pool;
 import com.sahared.ipam.pool.PoolRepository;
+import com.sahared.ipam.utilization.UtilizationService;
 import com.sahared.ipam.web.ApiException;
 import java.time.Clock;
 import java.time.Instant;
@@ -33,18 +37,27 @@ public class AllocationService {
     private final AllocationLockStrategy lockStrategy;
     private final TransactionTemplate transactionTemplate;
     private final Clock clock;
+    private final AuditService auditService;
+    private final IpamMetrics metrics;
+    private final UtilizationService utilizationService;
 
     public AllocationService(
             AllocationRepository allocationRepository,
             PoolRepository poolRepository,
             AllocationLockStrategy lockStrategy,
             PlatformTransactionManager transactionManager,
-            Clock clock) {
+            Clock clock,
+            AuditService auditService,
+            IpamMetrics metrics,
+            UtilizationService utilizationService) {
         this.allocationRepository = allocationRepository;
         this.poolRepository = poolRepository;
         this.lockStrategy = lockStrategy;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.clock = clock;
+        this.auditService = auditService;
+        this.metrics = metrics;
+        this.utilizationService = utilizationService;
     }
 
     /** Active locking strategy (for tests / diagnostics). */
@@ -59,6 +72,27 @@ public class AllocationService {
      * stampede the same first-fit block before the winner commits).
      */
     public AllocateResult allocate(
+            UUID poolId,
+            CreateAllocationRequest request,
+            String idempotencyKey) {
+        long start = System.nanoTime();
+        try {
+            AllocateResult result = doAllocate(poolId, request, idempotencyKey);
+            metrics.recordAllocationSuccess(System.nanoTime() - start, result.replayed());
+            if (!result.replayed()) {
+                utilizationService.forPool(poolId);
+            }
+            return result;
+        } catch (ApiException ex) {
+            metrics.recordAllocationFailure(System.nanoTime() - start, ex.getTitle());
+            throw ex;
+        } catch (RuntimeException ex) {
+            metrics.recordAllocationFailure(System.nanoTime() - start, "unexpected");
+            throw ex;
+        }
+    }
+
+    private AllocateResult doAllocate(
             UUID poolId,
             CreateAllocationRequest request,
             String idempotencyKey) {
@@ -196,13 +230,22 @@ public class AllocationService {
 
     private Allocation doInsert(
             UUID poolId, String cidr, CreateAllocationRequest request, String key) {
-        return allocationRepository.insert(
+        Allocation created = allocationRepository.insert(
                 poolId,
                 cidr,
                 request.owner().trim(),
                 blankToNull(request.reason()),
                 blankToNull(request.ticket()),
                 key);
+        auditService.record(
+                AuditEventType.ALLOCATION_CREATED,
+                poolId,
+                created.id(),
+                created.owner(),
+                created.reason(),
+                created.ticket(),
+                "cidr=" + created.cidr());
+        return created;
     }
 
     private AllocateResult resolveIdempotencyRace(
@@ -260,6 +303,16 @@ public class AllocationService {
                     "Already released",
                     "Allocation " + allocationId + " is no longer ACTIVE");
         }
+        auditService.record(
+                AuditEventType.ALLOCATION_RELEASED,
+                updated.poolId(),
+                updated.id(),
+                updated.owner(),
+                updated.reason(),
+                updated.ticket(),
+                "status=" + updated.status() + " cidr=" + updated.cidr());
+        metrics.recordRelease();
+        utilizationService.forPool(pool);
         return updated;
     }
 
@@ -283,6 +336,10 @@ public class AllocationService {
     public Optional<Allocation> findByIp(String ip) {
         Ipv4Address.parse(ip);
         return allocationRepository.findActiveByIp(ip.trim());
+    }
+
+    public Optional<Allocation> findById(UUID id) {
+        return allocationRepository.findById(id);
     }
 
     private String resolveExactCidr(Pool pool, String cidrText) {
