@@ -15,7 +15,7 @@
     <artifactId>ipam-service</artifactId>
     <version>0.1.0-SNAPSHOT</version>
     <name>ipam-service</name>
-    <description>Fabric IPAM REST service — Week 3: allocate-by-size, release, idempotency</description>
+    <description>Fabric IPAM REST service — Week 4: pluggable allocation locking strategies</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

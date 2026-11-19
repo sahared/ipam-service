@@ -4,7 +4,7 @@ Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 sub
 
 Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate by size or CIDR, strong consistency) — not a claim about AWS internal fabric IPAM.
 
-**Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · AWS CDK stretch only.
+**Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable allocation locks (default **advisory**) · AWS CDK stretch only.
 
 ## What’s in this repo
 
@@ -12,8 +12,9 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | --- | --- |
 | IPv4 CIDR math (`com.sahared.ipam.cidr`) | Week 1 — shipped |
 | Spring Boot + Flyway + pools + allocate-by-CIDR + GiST EXCLUDE | Week 2 — shipped |
-| Allocate-by-size (first-fit), release + cooldown, idempotency, free-blocks | Week 3 — this PR |
-| Three locking strategy benchmarks, buddy allocator, metrics/CDK | Later |
+| Allocate-by-size (first-fit), release + cooldown, idempotency, free-blocks | Week 3 — shipped |
+| Pluggable locking strategies + concurrency stress + benchmark | Week 4 — this PR |
+| Buddy allocator, metrics/Grafana, optional CDK | Later |
 
 ## Requirements
 
@@ -31,8 +32,31 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | `IPAM_DB_PASSWORD` | `ipam` | DB password |
 | `IPAM_API_KEY` | `dev-api-key-change-me` | Required on mutating requests via `X-API-Key` |
 | `IPAM_PORT` | `8080` | HTTP port |
+| `IPAM_LOCKING_STRATEGY` | `advisory` | `advisory` \| `pessimistic` \| `optimistic` |
+| `IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES` | `64` | Cap on GiST-conflict retries (optimistic only) |
 
 Mutating endpoints (`POST`, `DELETE`) require header `X-API-Key`. `GET` is open for local demo convenience.
+
+### Locking strategies
+
+GiST `EXCLUDE … inet_ops WITH &&` is always on. The pluggable strategy only controls how allocate work is serialized (or not) before insert:
+
+| Strategy | Mechanism | Best for |
+| --- | --- | --- |
+| **advisory** (default) | `pg_advisory_xact_lock` hashed from pool UUID | Hot pools; NetBox-style; no pool-row contention |
+| **pessimistic** | `SELECT … FROM pool WHERE id=? FOR UPDATE` | Simple demos |
+| **optimistic** | No pre-lock; on `23P01` savepoint-rollback, recompute next first-fit, retry | Many cold pools / low contention |
+
+```bash
+# production-shaped default
+IPAM_LOCKING_STRATEGY=advisory mvn spring-boot:run
+
+# compare alternatives
+IPAM_LOCKING_STRATEGY=pessimistic mvn spring-boot:run
+IPAM_LOCKING_STRATEGY=optimistic IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES=256 mvn spring-boot:run
+```
+
+Measured numbers: see [`docs/locking-benchmark.md`](docs/locking-benchmark.md).
 
 ## Schema highlights
 
@@ -91,7 +115,7 @@ Provide **exactly one** of `cidr` or `prefixLength` on allocate. Retries with th
 
 Conflict / validation:
 
-- **409** — overlapping allocation (or sibling pool)
+- **409** — overlapping allocation, sibling pool, or optimistic retry exhaustion
 - **422** — CIDR outside pool / invalid prefix / pool exhausted
 - **401** — missing/invalid API key on writes
 
@@ -108,8 +132,17 @@ mvn test
   - Release + per-pool cooldown
   - Idempotent retry
   - Free-blocks listing
+  - **Concurrency stress** — advisory/pessimistic: 50×200 allocate-by-size; optimistic: narrower fan-in (hot-pool cliff) — asserts unique CIDRs and SQL overlap count = 0
+  - **Benchmark harness** (`LockingBenchmarkTest`) — low vs higher contention timing; writes `target/locking-benchmark-results.md` (see [`docs/locking-benchmark.md`](docs/locking-benchmark.md))
 
-Docker must be available for the integration tests.
+Stress / benchmark only:
+
+```bash
+mvn -Dtest='*ConcurrencyStressTest' test
+mvn -Dtest=LockingBenchmarkTest test
+```
+
+Docker must be available for the integration tests. Surefire sets `DOCKER_API_VERSION=1.44` for Docker Engine 29+ compatibility.
 
 ## IPv4 CIDR module
 
@@ -131,4 +164,4 @@ Optional<Ipv4Cidr> next = FirstFitGapWalker.findFirstFit(
 
 ## Roadmap (later weeks)
 
-Three locking strategy benchmarks, buddy allocator, utilization metrics, optional AWS CDK.
+Buddy allocator, utilization / fragmentation metrics, Micrometer + Grafana, optional AWS CDK.

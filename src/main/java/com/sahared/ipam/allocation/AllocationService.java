@@ -3,37 +3,61 @@ package com.sahared.ipam.allocation;
 import com.sahared.ipam.cidr.FirstFitGapWalker;
 import com.sahared.ipam.cidr.Ipv4Address;
 import com.sahared.ipam.cidr.Ipv4Cidr;
+import com.sahared.ipam.locking.AllocationLockStrategy;
+import com.sahared.ipam.locking.OptimisticLockStrategy;
 import com.sahared.ipam.pool.Pool;
 import com.sahared.ipam.pool.PoolRepository;
 import com.sahared.ipam.web.ApiException;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
 public class AllocationService {
 
     private final AllocationRepository allocationRepository;
     private final PoolRepository poolRepository;
+    private final AllocationLockStrategy lockStrategy;
+    private final TransactionTemplate transactionTemplate;
     private final Clock clock;
 
     public AllocationService(
             AllocationRepository allocationRepository,
             PoolRepository poolRepository,
+            AllocationLockStrategy lockStrategy,
+            PlatformTransactionManager transactionManager,
             Clock clock) {
         this.allocationRepository = allocationRepository;
         this.poolRepository = poolRepository;
+        this.lockStrategy = lockStrategy;
+        this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.clock = clock;
     }
 
-    @Transactional
+    /** Active locking strategy (for tests / diagnostics). */
+    public AllocationLockStrategy lockStrategy() {
+        return lockStrategy;
+    }
+
+    /**
+     * Allocate by CIDR or prefix length. Advisory/pessimistic run in one
+     * transaction. Optimistic retries each candidate in a fresh transaction and
+     * skips CIDRs that already hit GiST exclusion/deadlock (so losers do not
+     * stampede the same first-fit block before the winner commits).
+     */
     public AllocateResult allocate(
             UUID poolId,
             CreateAllocationRequest request,
@@ -58,47 +82,147 @@ public class AllocationService {
                     "Provide exactly one of cidr or prefixLength");
         }
 
-        allocationRepository.advisoryLockPool(poolId);
+        if (bySize && lockStrategy.retriesOnExclusionConflict()) {
+            return allocateOptimisticBySize(pool, request, key);
+        }
+
+        return transactionTemplate.execute(status -> lockStrategy.withPoolLock(
+                poolId, () -> allocateUnderLock(pool, request, key, byCidr)));
+    }
+
+    private AllocateResult allocateOptimisticBySize(
+            Pool pool, CreateAllocationRequest request, String key) {
+        int maxAttempts = lockStrategy.maxExclusionRetries();
+        Set<Ipv4Cidr> skipped = new LinkedHashSet<>();
+        ExclusionConflictException lastConflict = null;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                Set<Ipv4Cidr> skipSnapshot = Set.copyOf(skipped);
+                return transactionTemplate.execute(status -> lockStrategy.withPoolLock(
+                        pool.id(),
+                        () -> allocateOptimisticAttempt(pool, request, key, skipSnapshot)));
+            } catch (ExclusionConflictException ex) {
+                lastConflict = ex;
+                skipped.add(Ipv4Cidr.parse(ex.cidr()));
+                if (attempt < maxAttempts) {
+                    OptimisticLockStrategy.backoffBeforeRetry(attempt);
+                }
+            }
+        }
+
+        throw new ApiException(
+                HttpStatus.CONFLICT,
+                "Allocation contention",
+                "Optimistic allocate exhausted "
+                        + maxAttempts
+                        + " retries after GiST exclusion/deadlock conflicts on pool "
+                        + pool.id()
+                        + " (skipped " + skipped.size() + " candidates)",
+                lastConflict);
+    }
+
+    private AllocateResult allocateOptimisticAttempt(
+            Pool pool,
+            CreateAllocationRequest request,
+            String key,
+            Set<Ipv4Cidr> skipped) {
         Instant now = clock.instant();
-        allocationRepository.expireCooldown(poolId, now);
+        allocationRepository.expireCooldown(pool.id(), now);
 
         if (key != null) {
             Optional<Allocation> existing =
-                    allocationRepository.findByPoolAndIdempotencyKey(poolId, key);
+                    allocationRepository.findByPoolAndIdempotencyKey(pool.id(), key);
             if (existing.isPresent()) {
                 return new AllocateResult(existing.get(), true);
             }
         }
 
-        String cidr = byCidr
-                ? resolveExactCidr(pool, request.cidr())
-                : resolveFirstFit(pool, request.prefixLength());
-
+        String cidr = resolveFirstFit(pool, request.prefixLength(), skipped);
         try {
-            Allocation created = allocationRepository.insert(
-                    poolId,
-                    cidr,
-                    request.owner().trim(),
-                    blankToNull(request.reason()),
-                    blankToNull(request.ticket()),
-                    key);
-            return new AllocateResult(created, false);
+            return new AllocateResult(doInsert(pool.id(), cidr, request, key), false);
         } catch (DuplicateKeyException ex) {
-            return allocationRepository.findByPoolAndIdempotencyKey(poolId, key)
-                    .map(a -> new AllocateResult(a, true))
-                    .orElseThrow(() -> new ApiException(
-                            HttpStatus.CONFLICT,
-                            "Idempotency conflict",
-                            "Idempotency-Key race could not be resolved",
-                            ex));
-        } catch (DataIntegrityViolationException ex) {
-            throw new ApiException(
-                    HttpStatus.CONFLICT,
-                    "Allocation overlap",
-                    "Requested CIDR " + cidr
-                            + " overlaps an existing allocation in this pool",
-                    ex);
+            return resolveIdempotencyRace(pool.id(), key, ex);
+        } catch (DataIntegrityViolationException | PessimisticLockingFailureException ex) {
+            throw new ExclusionConflictException(cidr, ex);
         }
+    }
+
+    private AllocateResult allocateUnderLock(
+            Pool pool,
+            CreateAllocationRequest request,
+            String key,
+            boolean byCidr) {
+        Instant now = clock.instant();
+        allocationRepository.expireCooldown(pool.id(), now);
+
+        if (key != null) {
+            Optional<Allocation> existing =
+                    allocationRepository.findByPoolAndIdempotencyKey(pool.id(), key);
+            if (existing.isPresent()) {
+                return new AllocateResult(existing.get(), true);
+            }
+        }
+
+        if (byCidr) {
+            return insertExact(pool, request, key);
+        }
+        return insertFirstFit(pool, request, key);
+    }
+
+    private AllocateResult insertExact(
+            Pool pool, CreateAllocationRequest request, String key) {
+        String cidr = resolveExactCidr(pool, request.cidr());
+        try {
+            return new AllocateResult(doInsert(pool.id(), cidr, request, key), false);
+        } catch (DuplicateKeyException ex) {
+            return resolveIdempotencyRace(pool.id(), key, ex);
+        } catch (DataIntegrityViolationException ex) {
+            throw overlapConflict(cidr, ex);
+        }
+    }
+
+    private AllocateResult insertFirstFit(
+            Pool pool, CreateAllocationRequest request, String key) {
+        String cidr = resolveFirstFit(pool, request.prefixLength(), Set.of());
+        try {
+            return new AllocateResult(doInsert(pool.id(), cidr, request, key), false);
+        } catch (DuplicateKeyException ex) {
+            return resolveIdempotencyRace(pool.id(), key, ex);
+        } catch (DataIntegrityViolationException ex) {
+            throw overlapConflict(cidr, ex);
+        }
+    }
+
+    private Allocation doInsert(
+            UUID poolId, String cidr, CreateAllocationRequest request, String key) {
+        return allocationRepository.insert(
+                poolId,
+                cidr,
+                request.owner().trim(),
+                blankToNull(request.reason()),
+                blankToNull(request.ticket()),
+                key);
+    }
+
+    private AllocateResult resolveIdempotencyRace(
+            UUID poolId, String key, DuplicateKeyException ex) {
+        return allocationRepository.findByPoolAndIdempotencyKey(poolId, key)
+                .map(a -> new AllocateResult(a, true))
+                .orElseThrow(() -> new ApiException(
+                        HttpStatus.CONFLICT,
+                        "Idempotency conflict",
+                        "Idempotency-Key race could not be resolved",
+                        ex));
+    }
+
+    private static ApiException overlapConflict(String cidr, DataIntegrityViolationException ex) {
+        return new ApiException(
+                HttpStatus.CONFLICT,
+                "Allocation overlap",
+                "Requested CIDR " + cidr
+                        + " overlaps an existing allocation in this pool",
+                ex);
     }
 
     @Transactional
@@ -175,7 +299,7 @@ public class AllocationService {
         return normalized;
     }
 
-    private String resolveFirstFit(Pool pool, int prefixLength) {
+    private String resolveFirstFit(Pool pool, int prefixLength, Set<Ipv4Cidr> skipped) {
         Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
         if (prefixLength < poolCidr.prefixLength() || prefixLength > 32) {
             throw new ApiException(
@@ -183,9 +307,11 @@ public class AllocationService {
                     "Invalid prefix length",
                     "prefixLength must be in [" + poolCidr.prefixLength() + ", 32]");
         }
-        List<Ipv4Cidr> occupied = allocationRepository.findOccupyingCidrs(pool.id()).stream()
-                .map(Ipv4Cidr::parse)
-                .toList();
+        List<Ipv4Cidr> occupied = new ArrayList<>(
+                allocationRepository.findOccupyingCidrs(pool.id()).stream()
+                        .map(Ipv4Cidr::parse)
+                        .toList());
+        occupied.addAll(skipped);
         return FirstFitGapWalker.findFirstFit(poolCidr, occupied, prefixLength)
                 .map(Ipv4Cidr::toString)
                 .orElseThrow(() -> new ApiException(

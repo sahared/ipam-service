@@ -33,6 +33,20 @@ public class PoolRepository {
         return rows.stream().findFirst();
     }
 
+    /**
+     * Row-lock the pool for the remainder of the current transaction
+     * ({@code SELECT … FOR UPDATE}). Used by {@code PessimisticLockStrategy}.
+     *
+     * @return true if the row exists and was locked
+     */
+    public boolean lockForUpdate(UUID id) {
+        List<UUID> rows = jdbc.query(
+                "SELECT id FROM pool WHERE id = :id FOR UPDATE",
+                new MapSqlParameterSource("id", id),
+                (rs, rowNum) -> rs.getObject("id", UUID.class));
+        return !rows.isEmpty();
+    }
+
     public List<Pool> findChildren(UUID parentId) {
         return jdbc.query(
                 "SELECT " + SELECT_COLUMNS + " FROM pool WHERE parent_id = :parentId ORDER BY cidr",
