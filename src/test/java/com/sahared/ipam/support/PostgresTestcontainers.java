@@ -14,7 +14,9 @@ public final class PostgresTestcontainers {
             new PostgreSQLContainer<>(DockerImageName.parse("postgres:16-alpine"))
                     .withDatabaseName("ipam")
                     .withUsername("ipam")
-                    .withPassword("ipam");
+                    .withPassword("ipam")
+                    // Headroom for stress suites (Hikari pools) + ad-hoc psql.
+                    .withCommand("postgres", "-c", "max_connections=200", "-c", "fsync=off");
 
     static {
         POSTGRES.start();
@@ -24,6 +26,7 @@ public final class PostgresTestcontainers {
     }
 
     public static void registerDatasource(DynamicPropertyRegistry registry) {
+        ensureRunning();
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
@@ -31,6 +34,13 @@ public final class PostgresTestcontainers {
     }
 
     public static PostgreSQLContainer<?> container() {
+        ensureRunning();
         return POSTGRES;
+    }
+
+    private static void ensureRunning() {
+        if (!POSTGRES.isRunning()) {
+            POSTGRES.start();
+        }
     }
 }

@@ -13,3 +13,7 @@ server:
 
 ipam:
   api-key: ${IPAM_API_KEY:dev-api-key-change-me}
+  locking:
+    # advisory (default) | pessimistic | optimistic
+    strategy: ${IPAM_LOCKING_STRATEGY:advisory}
+    optimistic-max-retries: ${IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES:64}

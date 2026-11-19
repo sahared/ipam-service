@@ -178,25 +178,39 @@ public class AllocationRepository {
                         .addValue("owner", owner));
     }
 
-    /** Transaction-scoped advisory lock keyed by pool id (stable hash). */
-    public void advisoryLockPool(UUID poolId) {
-        jdbc.queryForObject(
-                "SELECT pg_advisory_xact_lock(:k1, :k2)",
-                new MapSqlParameterSource()
-                        .addValue("k1", poolLockKey1(poolId))
-                        .addValue("k2", poolLockKey2(poolId)),
-                (rs, rowNum) -> Boolean.TRUE);
+    /**
+     * Count of overlapping live (+ cooling) allocation pairs in a pool.
+     * Correctness invariant: must be {@code 0} after any concurrent allocate storm.
+     */
+    public int countOverlappingLivePairs(UUID poolId) {
+        Integer count = jdbc.queryForObject(
+                """
+                SELECT COUNT(*) FROM allocation a1
+                JOIN allocation a2
+                  ON a1.pool_id = a2.pool_id
+                 AND a1.id < a2.id
+                 AND a1.status <> 'RELEASED'
+                 AND a2.status <> 'RELEASED'
+                 AND a1.cidr && a2.cidr
+                WHERE a1.pool_id = :poolId
+                """,
+                new MapSqlParameterSource("poolId", poolId),
+                Integer.class);
+        return count == null ? 0 : count;
     }
 
-    private static int poolLockKey1(UUID poolId) {
-        return (int) (poolId.getMostSignificantBits() ^ (poolId.getMostSignificantBits() >>> 32));
+    public int countOccupying(UUID poolId) {
+        Integer count = jdbc.queryForObject(
+                """
+                SELECT COUNT(*) FROM allocation
+                WHERE pool_id = :poolId AND status <> 'RELEASED'
+                """,
+                new MapSqlParameterSource("poolId", poolId),
+                Integer.class);
+        return count == null ? 0 : count;
     }
 
-    private static int poolLockKey2(UUID poolId) {
-        return (int) (poolId.getLeastSignificantBits() ^ (poolId.getLeastSignificantBits() >>> 32));
-    }
-
-    private static boolean isExclusionViolation(DataAccessException ex) {
+    static boolean isExclusionViolation(DataAccessException ex) {
         Throwable cause = ex.getMostSpecificCause();
         String sqlState = null;
         if (cause instanceof java.sql.SQLException sqlEx) {
