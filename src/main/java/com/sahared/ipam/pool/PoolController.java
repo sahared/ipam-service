@@ -5,6 +5,8 @@ import com.sahared.ipam.allocation.AllocationResponse;
 import com.sahared.ipam.allocation.AllocationService;
 import com.sahared.ipam.allocation.CreateAllocationRequest;
 import com.sahared.ipam.allocation.FreeBlockResponse;
+import com.sahared.ipam.utilization.PoolUtilization;
+import com.sahared.ipam.utilization.UtilizationService;
 import jakarta.validation.Valid;
 import java.util.List;
 import java.util.UUID;
@@ -26,21 +28,28 @@ public class PoolController {
 
     private final PoolService poolService;
     private final AllocationService allocationService;
+    private final UtilizationService utilizationService;
 
-    public PoolController(PoolService poolService, AllocationService allocationService) {
+    public PoolController(
+            PoolService poolService,
+            AllocationService allocationService,
+            UtilizationService utilizationService) {
         this.poolService = poolService;
         this.allocationService = allocationService;
+        this.utilizationService = utilizationService;
     }
 
     @PostMapping
     public ResponseEntity<PoolResponse> create(@Valid @RequestBody CreatePoolRequest request) {
         Pool created = poolService.create(request);
-        return ResponseEntity.status(HttpStatus.CREATED).body(PoolResponse.from(created));
+        PoolUtilization util = utilizationService.forPool(created);
+        return ResponseEntity.status(HttpStatus.CREATED).body(PoolResponse.from(created, util));
     }
 
     @GetMapping("/{id}")
     public PoolResponse get(@PathVariable UUID id) {
-        return PoolResponse.from(poolService.get(id));
+        Pool pool = poolService.get(id);
+        return PoolResponse.from(pool, utilizationService.forPool(pool));
     }
 
     @PostMapping("/{id}/allocations")
@@ -57,5 +66,10 @@ public class PoolController {
     @GetMapping("/{id}/free-blocks")
     public List<FreeBlockResponse> freeBlocks(@PathVariable UUID id) {
         return allocationService.freeBlocks(id);
+    }
+
+    @GetMapping("/{id}/utilization")
+    public PoolResponse.UtilizationView utilization(@PathVariable UUID id) {
+        return PoolResponse.UtilizationView.from(utilizationService.forPool(id));
     }
 }

@@ -10,15 +10,21 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 public class LockingConfig {
 
     @Bean
+    LockStrategyType lockStrategyType(IpamProperties properties) {
+        return properties.locking().type();
+    }
+
+    @Bean
     AllocationLockStrategy allocationLockStrategy(
+            LockStrategyType lockStrategyType,
             IpamProperties properties,
             NamedParameterJdbcTemplate jdbc,
             PoolRepository poolRepository) {
-        IpamProperties.Locking locking = properties.locking();
-        return switch (locking.type()) {
+        return switch (lockStrategyType) {
             case ADVISORY -> new AdvisoryLockStrategy(jdbc);
             case PESSIMISTIC -> new PessimisticLockStrategy(poolRepository);
-            case OPTIMISTIC -> new OptimisticLockStrategy(locking.optimisticMaxRetries());
+            case OPTIMISTIC -> new OptimisticLockStrategy(
+                    properties.locking().optimisticMaxRetries());
         };
     }
 }

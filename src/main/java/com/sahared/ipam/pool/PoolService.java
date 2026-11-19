@@ -1,5 +1,7 @@
 package com.sahared.ipam.pool;
 
+import com.sahared.ipam.audit.AuditEventType;
+import com.sahared.ipam.audit.AuditService;
 import com.sahared.ipam.cidr.Ipv4Cidr;
 import com.sahared.ipam.web.ApiException;
 import java.util.UUID;
@@ -12,9 +14,11 @@ import org.springframework.transaction.annotation.Transactional;
 public class PoolService {
 
     private final PoolRepository poolRepository;
+    private final AuditService auditService;
 
-    public PoolService(PoolRepository poolRepository) {
+    public PoolService(PoolRepository poolRepository, AuditService auditService) {
         this.poolRepository = poolRepository;
+        this.auditService = auditService;
     }
 
     @Transactional
@@ -52,7 +56,17 @@ public class PoolService {
         }
 
         try {
-            return poolRepository.insert(parentId, normalized, request.name().trim(), cooldown);
+            Pool created = poolRepository.insert(
+                    parentId, normalized, request.name().trim(), cooldown);
+            auditService.record(
+                    AuditEventType.POOL_CREATED,
+                    created.id(),
+                    null,
+                    "api",
+                    "pool create",
+                    null,
+                    "name=" + created.name() + " cidr=" + created.cidr());
+            return created;
         } catch (DataIntegrityViolationException ex) {
             throw new ApiException(
                     HttpStatus.CONFLICT,

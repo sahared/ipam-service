@@ -99,7 +99,8 @@ public final class FirstFitGapWalker {
         }
     }
 
-    static Optional<Ipv4Cidr> firstAlignedInUnsignedRange(
+    /** First aligned block of {@code prefixLength} in {@code [rangeStart, rangeEndExclusive)}. */
+    public static Optional<Ipv4Cidr> firstAlignedInUnsignedRange(
             long rangeStart,
             long rangeEndExclusive,
             int prefixLength) {
