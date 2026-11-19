@@ -1,0 +1,15 @@
+spring:
+  application:
+    name: ipam-service
+  datasource:
+    url: ${IPAM_DB_URL:jdbc:postgresql://localhost:5432/ipam}
+    username: ${IPAM_DB_USER:ipam}
+    password: ${IPAM_DB_PASSWORD:ipam}
+  flyway:
+    enabled: true
+
+server:
+  port: ${IPAM_PORT:8080}
+
+ipam:
+  api-key: ${IPAM_API_KEY:dev-api-key-change-me}
