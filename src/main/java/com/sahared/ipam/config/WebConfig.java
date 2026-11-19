@@ -1,5 +1,6 @@
 package com.sahared.ipam.config;
 
+import java.time.Clock;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -7,6 +8,11 @@ import org.springframework.core.Ordered;
 
 @Configuration
 public class WebConfig {
+
+    @Bean
+    Clock clock() {
+        return Clock.systemUTC();
+    }
 
     @Bean
     ApiKeyAuthFilter apiKeyAuthFilter(IpamProperties properties) {

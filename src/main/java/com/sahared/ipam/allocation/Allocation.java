@@ -12,6 +12,8 @@ public record Allocation(
         String ticket,
         String idempotencyKey,
         String status,
+        Instant releasedAt,
+        Instant reusableAfter,
         Instant createdAt,
         Instant updatedAt) {
 }
