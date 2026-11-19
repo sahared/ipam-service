@@ -11,6 +11,8 @@ public record AllocationResponse(
         String reason,
         String ticket,
         String status,
+        Instant releasedAt,
+        Instant reusableAfter,
         Instant createdAt) {
 
     public static AllocationResponse from(Allocation allocation) {
@@ -22,6 +24,8 @@ public record AllocationResponse(
                 allocation.reason(),
                 allocation.ticket(),
                 allocation.status(),
+                allocation.releasedAt(),
+                allocation.reusableAfter(),
                 allocation.createdAt());
     }
 }

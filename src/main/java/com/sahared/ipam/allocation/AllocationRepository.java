@@ -9,6 +9,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -19,7 +20,7 @@ public class AllocationRepository {
     private static final String SELECT_COLUMNS =
             """
             id, pool_id, cidr::text AS cidr, owner, reason, ticket,
-            idempotency_key, status, created_at, updated_at
+            idempotency_key, status, released_at, reusable_after, created_at, updated_at
             """;
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -36,11 +37,24 @@ public class AllocationRepository {
         return rows.stream().findFirst();
     }
 
+    public Optional<Allocation> findByPoolAndIdempotencyKey(UUID poolId, String idempotencyKey) {
+        List<Allocation> rows = jdbc.query(
+                """
+                SELECT %s FROM allocation
+                WHERE pool_id = :poolId AND idempotency_key = :idempotencyKey
+                """.formatted(SELECT_COLUMNS),
+                new MapSqlParameterSource()
+                        .addValue("poolId", poolId)
+                        .addValue("idempotencyKey", idempotencyKey),
+                (rs, rowNum) -> mapAllocation(rs));
+        return rows.stream().findFirst();
+    }
+
     public Optional<Allocation> findActiveByIp(String ip) {
         List<Allocation> rows = jdbc.query(
                 """
                 SELECT %s FROM allocation
-                WHERE status <> 'RELEASED'
+                WHERE status = 'ACTIVE'
                   AND cidr >>= CAST(:ip AS inet)
                 ORDER BY masklen(cidr) DESC, created_at ASC
                 LIMIT 1
@@ -50,34 +64,102 @@ public class AllocationRepository {
         return rows.stream().findFirst();
     }
 
+    /**
+     * Live + cooling CIDRs that still occupy pool space (status &lt;&gt; RELEASED).
+     */
+    public List<String> findOccupyingCidrs(UUID poolId) {
+        return jdbc.query(
+                """
+                SELECT cidr::text AS cidr FROM allocation
+                WHERE pool_id = :poolId AND status <> 'RELEASED'
+                ORDER BY cidr
+                """,
+                new MapSqlParameterSource("poolId", poolId),
+                (rs, rowNum) -> rs.getString("cidr"));
+    }
+
+    /**
+     * Flip expired COOLING rows to RELEASED so GiST EXCLUDE frees the space.
+     *
+     * @return number of rows expired
+     */
+    public int expireCooldown(UUID poolId, Instant now) {
+        return jdbc.update(
+                """
+                UPDATE allocation
+                SET status = 'RELEASED',
+                    updated_at = :now
+                WHERE pool_id = :poolId
+                  AND status = 'COOLING'
+                  AND reusable_after IS NOT NULL
+                  AND reusable_after <= :now
+                """,
+                new MapSqlParameterSource()
+                        .addValue("poolId", poolId)
+                        .addValue("now", Timestamp.from(now)));
+    }
+
     public Allocation insert(
             UUID poolId,
             String cidr,
             String owner,
             String reason,
-            String ticket) {
+            String ticket,
+            String idempotencyKey) {
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("poolId", poolId)
                 .addValue("cidr", cidr)
                 .addValue("owner", owner)
                 .addValue("reason", reason)
-                .addValue("ticket", ticket);
+                .addValue("ticket", ticket)
+                .addValue("idempotencyKey", idempotencyKey);
         try {
             return jdbc.queryForObject(
                     """
-                    INSERT INTO allocation (pool_id, cidr, owner, reason, ticket)
-                    VALUES (:poolId, CAST(:cidr AS cidr), :owner, :reason, :ticket)
+                    INSERT INTO allocation
+                        (pool_id, cidr, owner, reason, ticket, idempotency_key)
+                    VALUES
+                        (:poolId, CAST(:cidr AS cidr), :owner, :reason, :ticket, :idempotencyKey)
                     RETURNING id, pool_id, cidr::text AS cidr, owner, reason, ticket,
-                              idempotency_key, status, created_at, updated_at
+                              idempotency_key, status, released_at, reusable_after,
+                              created_at, updated_at
                     """,
                     params,
                     (rs, rowNum) -> mapAllocation(rs));
         } catch (DataAccessException ex) {
+            if (isUniqueIdempotencyViolation(ex)) {
+                throw new DuplicateKeyException("idempotency key conflict", ex);
+            }
             if (isExclusionViolation(ex)) {
                 throw new DataIntegrityViolationException("allocation overlap", ex);
             }
             throw ex;
         }
+    }
+
+    public Allocation release(UUID id, String nextStatus, Instant releasedAt, Instant reusableAfter) {
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("id", id)
+                .addValue("status", nextStatus)
+                .addValue("releasedAt", Timestamp.from(releasedAt))
+                .addValue(
+                        "reusableAfter",
+                        reusableAfter == null ? null : Timestamp.from(reusableAfter));
+        List<Allocation> rows = jdbc.query(
+                """
+                UPDATE allocation
+                SET status = :status,
+                    released_at = :releasedAt,
+                    reusable_after = :reusableAfter,
+                    updated_at = :releasedAt
+                WHERE id = :id AND status = 'ACTIVE'
+                RETURNING id, pool_id, cidr::text AS cidr, owner, reason, ticket,
+                          idempotency_key, status, released_at, reusable_after,
+                          created_at, updated_at
+                """,
+                params,
+                (rs, rowNum) -> mapAllocation(rs));
+        return rows.isEmpty() ? null : rows.getFirst();
     }
 
     /**
@@ -96,6 +178,24 @@ public class AllocationRepository {
                         .addValue("owner", owner));
     }
 
+    /** Transaction-scoped advisory lock keyed by pool id (stable hash). */
+    public void advisoryLockPool(UUID poolId) {
+        jdbc.queryForObject(
+                "SELECT pg_advisory_xact_lock(:k1, :k2)",
+                new MapSqlParameterSource()
+                        .addValue("k1", poolLockKey1(poolId))
+                        .addValue("k2", poolLockKey2(poolId)),
+                (rs, rowNum) -> Boolean.TRUE);
+    }
+
+    private static int poolLockKey1(UUID poolId) {
+        return (int) (poolId.getMostSignificantBits() ^ (poolId.getMostSignificantBits() >>> 32));
+    }
+
+    private static int poolLockKey2(UUID poolId) {
+        return (int) (poolId.getLeastSignificantBits() ^ (poolId.getLeastSignificantBits() >>> 32));
+    }
+
     private static boolean isExclusionViolation(DataAccessException ex) {
         Throwable cause = ex.getMostSpecificCause();
         String sqlState = null;
@@ -109,6 +209,17 @@ public class AllocationRepository {
                                 || message.contains("allocation_no_overlap")));
     }
 
+    private static boolean isUniqueIdempotencyViolation(DataAccessException ex) {
+        Throwable cause = ex.getMostSpecificCause();
+        String sqlState = null;
+        if (cause instanceof java.sql.SQLException sqlEx) {
+            sqlState = sqlEx.getSQLState();
+        }
+        String message = cause != null ? cause.getMessage() : ex.getMessage();
+        return "23505".equals(sqlState)
+                || (message != null && message.contains("allocation_pool_idempotency_key_uidx"));
+    }
+
     private static Allocation mapAllocation(ResultSet rs) throws SQLException {
         return new Allocation(
                 rs.getObject("id", UUID.class),
@@ -119,6 +230,8 @@ public class AllocationRepository {
                 rs.getString("ticket"),
                 rs.getString("idempotency_key"),
                 rs.getString("status"),
+                toInstant(rs.getTimestamp("released_at")),
+                toInstant(rs.getTimestamp("reusable_after")),
                 toInstant(rs.getTimestamp("created_at")),
                 toInstant(rs.getTimestamp("updated_at")));
     }
