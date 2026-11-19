@@ -1,5 +1,6 @@
 package com.sahared.ipam.allocation;
 
+import com.sahared.ipam.allocator.AllocationAlgorithm;
 import com.sahared.ipam.audit.AuditEventType;
 import com.sahared.ipam.audit.AuditService;
 import com.sahared.ipam.cidr.FirstFitGapWalker;
@@ -14,7 +15,6 @@ import com.sahared.ipam.utilization.UtilizationService;
 import com.sahared.ipam.web.ApiException;
 import java.time.Clock;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -35,6 +35,7 @@ public class AllocationService {
     private final AllocationRepository allocationRepository;
     private final PoolRepository poolRepository;
     private final AllocationLockStrategy lockStrategy;
+    private final AllocationAlgorithm allocationAlgorithm;
     private final TransactionTemplate transactionTemplate;
     private final Clock clock;
     private final AuditService auditService;
@@ -45,6 +46,7 @@ public class AllocationService {
             AllocationRepository allocationRepository,
             PoolRepository poolRepository,
             AllocationLockStrategy lockStrategy,
+            AllocationAlgorithm allocationAlgorithm,
             PlatformTransactionManager transactionManager,
             Clock clock,
             AuditService auditService,
@@ -53,6 +55,7 @@ public class AllocationService {
         this.allocationRepository = allocationRepository;
         this.poolRepository = poolRepository;
         this.lockStrategy = lockStrategy;
+        this.allocationAlgorithm = allocationAlgorithm;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.clock = clock;
         this.auditService = auditService;
@@ -63,6 +66,11 @@ public class AllocationService {
     /** Active locking strategy (for tests / diagnostics). */
     public AllocationLockStrategy lockStrategy() {
         return lockStrategy;
+    }
+
+    /** Active allocate-by-size algorithm (for tests / diagnostics). */
+    public AllocationAlgorithm allocationAlgorithm() {
+        return allocationAlgorithm;
     }
 
     /**
@@ -172,7 +180,7 @@ public class AllocationService {
             }
         }
 
-        String cidr = resolveFirstFit(pool, request.prefixLength(), skipped);
+        String cidr = resolveBySize(pool, request.prefixLength(), skipped);
         try {
             return new AllocateResult(doInsert(pool.id(), cidr, request, key), false);
         } catch (DuplicateKeyException ex) {
@@ -201,7 +209,7 @@ public class AllocationService {
         if (byCidr) {
             return insertExact(pool, request, key);
         }
-        return insertFirstFit(pool, request, key);
+        return insertBySize(pool, request, key);
     }
 
     private AllocateResult insertExact(
@@ -216,9 +224,9 @@ public class AllocationService {
         }
     }
 
-    private AllocateResult insertFirstFit(
+    private AllocateResult insertBySize(
             Pool pool, CreateAllocationRequest request, String key) {
-        String cidr = resolveFirstFit(pool, request.prefixLength(), Set.of());
+        String cidr = resolveBySize(pool, request.prefixLength(), Set.of());
         try {
             return new AllocateResult(doInsert(pool.id(), cidr, request, key), false);
         } catch (DuplicateKeyException ex) {
@@ -356,7 +364,7 @@ public class AllocationService {
         return normalized;
     }
 
-    private String resolveFirstFit(Pool pool, int prefixLength, Set<Ipv4Cidr> skipped) {
+    private String resolveBySize(Pool pool, int prefixLength, Set<Ipv4Cidr> skipped) {
         Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
         if (prefixLength < poolCidr.prefixLength() || prefixLength > 32) {
             throw new ApiException(
@@ -364,18 +372,20 @@ public class AllocationService {
                     "Invalid prefix length",
                     "prefixLength must be in [" + poolCidr.prefixLength() + ", 32]");
         }
-        List<Ipv4Cidr> occupied = new ArrayList<>(
-                allocationRepository.findOccupyingCidrs(pool.id()).stream()
-                        .map(Ipv4Cidr::parse)
-                        .toList());
-        occupied.addAll(skipped);
-        return FirstFitGapWalker.findFirstFit(poolCidr, occupied, prefixLength)
+        List<Ipv4Cidr> occupied = allocationRepository.findOccupyingCidrs(pool.id()).stream()
+                .map(Ipv4Cidr::parse)
+                .toList();
+        return allocationAlgorithm
+                .findFree(poolCidr, occupied, prefixLength, skipped)
                 .map(Ipv4Cidr::toString)
                 .orElseThrow(() -> new ApiException(
                         HttpStatus.UNPROCESSABLE_ENTITY,
                         "Pool exhausted",
                         "No free aligned /" + prefixLength + " block in pool "
-                                + pool.cidr()));
+                                + pool.cidr()
+                                + " (allocator="
+                                + allocationAlgorithm.type().configValue()
+                                + ")"));
     }
 
     private Pool requirePool(UUID poolId) {

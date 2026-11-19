@@ -1,5 +1,6 @@
 package com.sahared.ipam.metrics;
 
+import com.sahared.ipam.allocator.AllocatorStrategyType;
 import com.sahared.ipam.locking.LockStrategyType;
 import com.sahared.ipam.utilization.PoolUtilization;
 import io.micrometer.core.instrument.Counter;
@@ -27,20 +28,26 @@ public class IpamMetrics {
 
     private final MeterRegistry registry;
     private final LockStrategyType lockStrategy;
+    private final AllocatorStrategyType allocatorStrategy;
     private final Counter highUtilizationAlerts;
     private final Map<UUID, AtomicReference<Double>> utilizationGauges = new ConcurrentHashMap<>();
     private final Map<UUID, AtomicReference<Double>> fragmentationGauges = new ConcurrentHashMap<>();
     private final Map<UUID, Boolean> alertLatched = new ConcurrentHashMap<>();
 
-    public IpamMetrics(MeterRegistry registry, LockStrategyType lockStrategy) {
+    public IpamMetrics(
+            MeterRegistry registry,
+            LockStrategyType lockStrategy,
+            AllocatorStrategyType allocatorStrategy) {
         this.registry = registry;
         this.lockStrategy = lockStrategy;
+        this.allocatorStrategy = allocatorStrategy;
         this.highUtilizationAlerts = Counter.builder("ipam.pool.utilization.high")
                 .description("Times a pool crossed the " + ALERT_THRESHOLD_PERCENT
                         + "% utilization alert threshold")
                 .register(registry);
         Counter.builder("ipam.allocation")
                 .tag("strategy", lockStrategy.name().toLowerCase())
+                .tag("allocator", allocatorStrategy.configValue())
                 .tag("outcome", "init")
                 .register(registry)
                 .increment(0);
@@ -51,12 +58,14 @@ public class IpamMetrics {
         Timer.builder("ipam.allocation.latency")
                 .description("Allocate request latency")
                 .tag("strategy", strategyTag())
+                .tag("allocator", allocatorTag())
                 .tag("outcome", outcome)
                 .register(registry)
                 .record(nanos, TimeUnit.NANOSECONDS);
         Counter.builder("ipam.allocation")
                 .description("Allocate request count")
                 .tag("strategy", strategyTag())
+                .tag("allocator", allocatorTag())
                 .tag("outcome", outcome)
                 .register(registry)
                 .increment();
@@ -66,12 +75,14 @@ public class IpamMetrics {
         Timer.builder("ipam.allocation.latency")
                 .description("Allocate request latency")
                 .tag("strategy", strategyTag())
+                .tag("allocator", allocatorTag())
                 .tag("outcome", "error")
                 .register(registry)
                 .record(nanos, TimeUnit.NANOSECONDS);
         Counter.builder("ipam.allocation")
                 .description("Allocate request count")
                 .tag("strategy", strategyTag())
+                .tag("allocator", allocatorTag())
                 .tag("outcome", "error")
                 .tag("reason", sanitize(reason))
                 .register(registry)
@@ -82,6 +93,7 @@ public class IpamMetrics {
         Counter.builder("ipam.allocation.release")
                 .description("Successful allocation releases")
                 .tag("strategy", strategyTag())
+                .tag("allocator", allocatorTag())
                 .register(registry)
                 .increment();
     }
@@ -136,6 +148,10 @@ public class IpamMetrics {
 
     private String strategyTag() {
         return lockStrategy.name().toLowerCase();
+    }
+
+    private String allocatorTag() {
+        return allocatorStrategy.configValue();
     }
 
     private static String sanitize(String reason) {
