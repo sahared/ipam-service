@@ -4,6 +4,8 @@ Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 and
 
 Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate by size or CIDR, strong consistency) — not a claim about AWS internal fabric IPAM.
 
+**Design document:** [`docs/design.md`](docs/design.md) — Amazon-style narrative (problem, API, GiST exclusion, locking/allocator benchmarks, CAP, interview FAQ).
+
 **Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable locks (default **advisory**) · pluggable allocate-by-size (default **first-fit**, optional **buddy**) · Micrometer + Prometheus · AWS CDK stretch only.
 
 ## What’s in this repo
