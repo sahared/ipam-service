@@ -4,7 +4,7 @@ Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 sub
 
 Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate by size or CIDR, strong consistency) — not a claim about AWS internal fabric IPAM.
 
-**Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable allocation locks (default **advisory**) · Micrometer + Prometheus · AWS CDK stretch only.
+**Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable locks (default **advisory**) · pluggable allocate-by-size (default **first-fit**, optional **buddy**) · Micrometer + Prometheus · AWS CDK stretch only.
 
 ## What’s in this repo
 
@@ -14,8 +14,9 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | Spring Boot + Flyway + pools + allocate-by-CIDR + GiST EXCLUDE | Week 2 — shipped |
 | Allocate-by-size (first-fit), release + cooldown, idempotency, free-blocks | Week 3 — shipped |
 | Pluggable locking strategies + concurrency stress + benchmark | Week 4 — shipped |
-| Audit log, utilization / fragmentation, Micrometer + Prometheus, compose demo | Week 5 — this PR |
-| Buddy allocator, optional CDK | Later |
+| Audit log, utilization / fragmentation, Micrometer + Prometheus, compose demo | Week 5 — shipped |
+| Buddy allocator + pluggable allocation strategy + fragmentation benchmark | Stretch — this PR |
+| Optional CDK | Later |
 
 ## Requirements
 
@@ -35,6 +36,7 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | `IPAM_PORT` | `8080` | HTTP port |
 | `IPAM_LOCKING_STRATEGY` | `advisory` | `advisory` \| `pessimistic` \| `optimistic` |
 | `IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES` | `64` | Cap on GiST-conflict retries (optimistic only) |
+| `IPAM_ALLOCATOR_STRATEGY` | `first-fit` | `first-fit` \| `buddy` |
 
 Mutating endpoints (`POST`, `DELETE`) require header `X-API-Key`. `GET` is open for local demo convenience. Actuator (`/actuator/*`) is open for scrape.
 
@@ -46,9 +48,26 @@ GiST `EXCLUDE … inet_ops WITH &&` is always on. The pluggable strategy only co
 | --- | --- | --- |
 | **advisory** (default) | `pg_advisory_xact_lock` hashed from pool UUID | Hot pools; NetBox-style; no pool-row contention |
 | **pessimistic** | `SELECT … FROM pool WHERE id=? FOR UPDATE` | Simple demos |
-| **optimistic** | No pre-lock; on `23P01` savepoint-rollback, recompute next first-fit, retry | Many cold pools / low contention |
+| **optimistic** | No pre-lock; on `23P01` savepoint-rollback, recompute next size candidate, retry | Many cold pools / low contention |
 
 Measured numbers: see [`docs/locking-benchmark.md`](docs/locking-benchmark.md).
+
+### Allocation strategies
+
+GiST `EXCLUDE` is always on. `ipam.allocator.strategy` only changes how
+allocate-by-size picks the next CIDR:
+
+| Strategy | Mechanism | Best for |
+| --- | --- | --- |
+| **first-fit** (default) | Gap walk; first aligned candidate | Predictable “next free”; production default |
+| **buddy** | Power-of-two splits from free buddy blocks; coalesce free buddies when space is `RELEASED` (not `COOLING`) | Mixed sizes + churn; lower fragmentation in measured runs |
+
+```bash
+IPAM_ALLOCATOR_STRATEGY=first-fit   # default
+IPAM_ALLOCATOR_STRATEGY=buddy
+```
+
+Measured fragmentation vs first-fit: [`docs/allocator-benchmark.md`](docs/allocator-benchmark.md).
 
 ### Observability
 
@@ -113,7 +132,7 @@ curl -sS -X POST http://localhost:8080/v1/pools/<pool-uuid>/allocations \
   -H "Idempotency-Key: leaf-1" \
   -d '{"cidr":"10.0.1.0/26","owner":"team-net","reason":"leaf","ticket":"NET-1"}'
 
-# Allocate by size (first-fit gap walking, aligned)
+# Allocate by size (strategy from IPAM_ALLOCATOR_STRATEGY; default first-fit)
 curl -sS -X POST http://localhost:8080/v1/pools/<pool-uuid>/allocations \
   -H "Content-Type: application/json" \
   -H "X-API-Key: $IPAM_API_KEY" \
@@ -154,23 +173,25 @@ Conflict / validation:
 mvn test
 ```
 
-- Unit + jqwik property tests for the CIDR library and first-fit gap walker
+- Unit + jqwik property tests for the CIDR library, first-fit gap walker, and buddy allocator
 - Unit tests for utilization / fragmentation math
 - Testcontainers PostgreSQL integration tests:
   - GiST exclusion rejects overlapping inserts
-  - Allocate-by-CIDR and allocate-by-size
+  - Allocate-by-CIDR and allocate-by-size (first-fit default)
+  - Buddy allocate-by-size + release coalesce (`BuddyAllocatorIntegrationTest`)
   - Release + per-pool cooldown
   - Idempotent retry
   - Free-blocks listing
   - Audit writes + utilization enrichment + Prometheus scrape / 80% alert counter
   - **Concurrency stress** — advisory/pessimistic: 50×200 allocate-by-size; optimistic: narrower fan-in — asserts unique CIDRs and SQL overlap count = 0
-  - **Benchmark harness** (`LockingBenchmarkTest`) — see [`docs/locking-benchmark.md`](docs/locking-benchmark.md)
+  - **Benchmark harnesses** — locking ([`docs/locking-benchmark.md`](docs/locking-benchmark.md)) and allocator fragmentation ([`docs/allocator-benchmark.md`](docs/allocator-benchmark.md))
 
 Stress / benchmark only:
 
 ```bash
 mvn -Dtest='*ConcurrencyStressTest' test
 mvn -Dtest=LockingBenchmarkTest test
+mvn -Dtest=AllocatorFragmentationBenchmarkTest test
 ```
 
 Docker must be available for the integration tests. Surefire sets `DOCKER_API_VERSION=1.44` for Docker Engine 29+ compatibility.
@@ -184,6 +205,7 @@ Package: [`com.sahared.ipam.cidr`](src/main/java/com/sahared/ipam/cidr)
 | `Ipv4Address` | Dotted-quad parse/format; unsigned compare / add / subtract |
 | `Ipv4Cidr` | Network CIDR math (alignment, containment, gap primitives) |
 | `FirstFitGapWalker` | First-fit allocate-by-size over occupied blocks |
+| `BuddyAllocator` | Power-of-two buddy split / coalesce allocate-by-size |
 | `InvalidCidrException` | Invalid syntax, prefix, or host bits set |
 
 ```java
@@ -191,8 +213,15 @@ Ipv4Cidr pool = Ipv4Cidr.parse("10.0.0.0/24");
 Optional<Ipv4Cidr> next = FirstFitGapWalker.findFirstFit(
         pool, List.of(Ipv4Cidr.parse("10.0.0.0/26")), 26);
 // → 10.0.0.64/26
+
+Optional<Ipv4Cidr> buddy = BuddyAllocator.findFit(
+        pool, List.of(Ipv4Cidr.parse("10.0.0.0/25")), 26);
+// → 10.0.0.128/26 (split upper free /25)
 ```
 
-## Roadmap (later weeks)
+Pluggable service wiring: `com.sahared.ipam.allocator` (`AllocationAlgorithm`,
+`first-fit` \| `buddy` via `IPAM_ALLOCATOR_STRATEGY`).
 
-Buddy allocator, optional AWS CDK (ECS + RDS).
+## Roadmap (later)
+
+Optional AWS CDK (ECS + RDS).

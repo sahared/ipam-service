@@ -215,6 +215,45 @@ public final class Ipv4Cidr implements Comparable<Ipv4Cidr> {
     }
 
     /**
+     * The other half of this block's parent (XOR of network with block size).
+     * For example {@code 10.0.0.0/25}.buddy() → {@code 10.0.0.128/25}.
+     */
+    public Ipv4Cidr buddy() {
+        long size = addressCount();
+        long buddyStart = network.toUnsignedLong() ^ size;
+        return of(Ipv4Address.ofUnsignedLong(buddyStart), prefixLength);
+    }
+
+    /** Whether {@code other} is the binary buddy of this block (same size, adjacent pair). */
+    public boolean isBuddyOf(Ipv4Cidr other) {
+        Objects.requireNonNull(other, "other");
+        return prefixLength == other.prefixLength && buddy().equals(other);
+    }
+
+    /**
+     * Parent block covering this CIDR and its buddy ({@code /n} → {@code /(n-1)}).
+     *
+     * @throws InvalidCidrException if this is a {@code /0}
+     */
+    public Ipv4Cidr parent() {
+        if (prefixLength <= 0) {
+            throw new InvalidCidrException("Cannot take parent of /0: " + this);
+        }
+        return networkOf(network, prefixLength - 1);
+    }
+
+    /**
+     * If {@code other} is this block's buddy, returns the merged parent; otherwise empty.
+     */
+    public Optional<Ipv4Cidr> tryMergeWithBuddy(Ipv4Cidr other) {
+        Objects.requireNonNull(other, "other");
+        if (!isBuddyOf(other) || prefixLength == 0) {
+            return Optional.empty();
+        }
+        return Optional.of(parent());
+    }
+
+    /**
      * Enumerates every aligned child block of {@code childPrefixLength} inside this parent,
      * in ascending address order. Suitable as the candidate stream for first-fit gap walking
      * once occupied ranges are filtered by the caller.

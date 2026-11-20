@@ -35,3 +35,6 @@ ipam:
     # advisory (default) | pessimistic | optimistic
     strategy: ${IPAM_LOCKING_STRATEGY:advisory}
     optimistic-max-retries: ${IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES:64}
+  allocator:
+    # first-fit (default) | buddy
+    strategy: ${IPAM_ALLOCATOR_STRATEGY:first-fit}
