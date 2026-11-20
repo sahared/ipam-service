@@ -1,7 +1,10 @@
 package com.sahared.ipam.utilization;
 
 import com.sahared.ipam.allocation.AllocationRepository;
+import com.sahared.ipam.cidr.Cidrs;
+import com.sahared.ipam.cidr.IpFamily;
 import com.sahared.ipam.cidr.Ipv4Cidr;
+import com.sahared.ipam.cidr.Ipv6Cidr;
 import com.sahared.ipam.metrics.IpamMetrics;
 import com.sahared.ipam.pool.Pool;
 import com.sahared.ipam.pool.PoolRepository;
@@ -49,11 +52,17 @@ public class UtilizationService {
 
     private PoolUtilization computeAndObserve(Pool pool) {
         allocationRepository.expireCooldown(pool.id(), clock.instant());
-        Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
-        List<Ipv4Cidr> occupied = allocationRepository.findOccupyingCidrs(pool.id()).stream()
-                .map(Ipv4Cidr::parse)
-                .toList();
-        PoolUtilization util = UtilizationCalculator.compute(poolCidr, occupied);
+        List<String> occupying = allocationRepository.findOccupyingCidrs(pool.id());
+        PoolUtilization util;
+        if (Cidrs.familyOfCidr(pool.cidr()) == IpFamily.IPV6) {
+            Ipv6Cidr poolCidr = Ipv6Cidr.parse(pool.cidr());
+            List<Ipv6Cidr> occupied = occupying.stream().map(Ipv6Cidr::parse).toList();
+            util = UtilizationCalculator.compute(poolCidr, occupied);
+        } else {
+            Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
+            List<Ipv4Cidr> occupied = occupying.stream().map(Ipv4Cidr::parse).toList();
+            util = UtilizationCalculator.compute(poolCidr, occupied);
+        }
         metrics.observeUtilization(pool.id(), pool.cidr(), util);
         return util;
     }

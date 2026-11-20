@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
 
 import com.sahared.ipam.cidr.Ipv4Cidr;
+import com.sahared.ipam.cidr.Ipv6Cidr;
+import java.math.BigInteger;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -14,11 +16,11 @@ class UtilizationCalculatorTest {
         Ipv4Cidr pool = Ipv4Cidr.parse("10.0.0.0/24");
         PoolUtilization util = UtilizationCalculator.compute(pool, List.of());
 
-        assertThat(util.poolAddressCount()).isEqualTo(256);
-        assertThat(util.allocatedAddressCount()).isZero();
-        assertThat(util.freeAddressCount()).isEqualTo(256);
+        assertThat(util.poolAddressCount()).isEqualByComparingTo(BigInteger.valueOf(256));
+        assertThat(util.allocatedAddressCount()).isEqualByComparingTo(BigInteger.ZERO);
+        assertThat(util.freeAddressCount()).isEqualByComparingTo(BigInteger.valueOf(256));
         assertThat(util.utilizationPercent()).isEqualTo(0.0);
-        assertThat(util.largestFreeBlockAddresses()).isEqualTo(256);
+        assertThat(util.largestFreeBlockAddresses()).isEqualByComparingTo(BigInteger.valueOf(256));
         assertThat(util.largestFreeBlockPrefixLength()).isEqualTo(24);
         assertThat(util.largestFreeBlockCidr()).isEqualTo("10.0.0.0/24");
         assertThat(util.fragmentationIndex()).isEqualTo(0.0);
@@ -31,9 +33,9 @@ class UtilizationCalculatorTest {
         PoolUtilization util = UtilizationCalculator.compute(
                 pool, List.of(Ipv4Cidr.parse("10.0.0.0/25")));
 
-        assertThat(util.allocatedAddressCount()).isEqualTo(128);
+        assertThat(util.allocatedAddressCount()).isEqualByComparingTo(BigInteger.valueOf(128));
         assertThat(util.utilizationPercent()).isEqualTo(50.0);
-        assertThat(util.largestFreeBlockAddresses()).isEqualTo(128);
+        assertThat(util.largestFreeBlockAddresses()).isEqualByComparingTo(BigInteger.valueOf(128));
         assertThat(util.largestFreeBlockPrefixLength()).isEqualTo(25);
         assertThat(util.largestFreeBlockCidr()).isEqualTo("10.0.0.128/25");
         assertThat(util.fragmentationIndex()).isEqualTo(0.0);
@@ -49,10 +51,10 @@ class UtilizationCalculatorTest {
                         Ipv4Cidr.parse("10.0.0.0/26"),
                         Ipv4Cidr.parse("10.0.0.128/26")));
 
-        assertThat(util.allocatedAddressCount()).isEqualTo(128);
-        assertThat(util.freeAddressCount()).isEqualTo(128);
+        assertThat(util.allocatedAddressCount()).isEqualByComparingTo(BigInteger.valueOf(128));
+        assertThat(util.freeAddressCount()).isEqualByComparingTo(BigInteger.valueOf(128));
         assertThat(util.utilizationPercent()).isEqualTo(50.0);
-        assertThat(util.largestFreeBlockAddresses()).isEqualTo(64);
+        assertThat(util.largestFreeBlockAddresses()).isEqualByComparingTo(BigInteger.valueOf(64));
         assertThat(util.fragmentationIndex()).isCloseTo(0.5, within(0.0001));
         assertThat(util.largestFreeBlockPrefixLength()).isEqualTo(26);
     }
@@ -64,8 +66,8 @@ class UtilizationCalculatorTest {
                 pool, List.of(Ipv4Cidr.parse("10.0.0.0/30")));
 
         assertThat(util.utilizationPercent()).isEqualTo(100.0);
-        assertThat(util.freeAddressCount()).isZero();
-        assertThat(util.largestFreeBlockAddresses()).isZero();
+        assertThat(util.freeAddressCount()).isEqualByComparingTo(BigInteger.ZERO);
+        assertThat(util.largestFreeBlockAddresses()).isEqualByComparingTo(BigInteger.ZERO);
         assertThat(util.largestFreeBlockCidr()).isNull();
         assertThat(util.fragmentationIndex()).isEqualTo(1.0);
         assertThat(util.aboveThreshold(80.0)).isTrue();
@@ -92,5 +94,22 @@ class UtilizationCalculatorTest {
                         Ipv4Cidr.parse("10.1.0.192/27")));
         assertThat(above.utilizationPercent()).isGreaterThanOrEqualTo(80.0);
         assertThat(above.aboveThreshold(80.0)).isTrue();
+    }
+
+    @Test
+    void ipv6Slash64PoolUsesBigIntegerCounts() {
+        Ipv6Cidr pool = Ipv6Cidr.parse("2001:db8:1::/48");
+        PoolUtilization empty = UtilizationCalculator.compute(pool, List.of());
+        assertThat(empty.poolAddressCount())
+                .isEqualByComparingTo(BigInteger.ONE.shiftLeft(80));
+        assertThat(empty.utilizationPercent()).isEqualTo(0.0);
+
+        PoolUtilization oneRack = UtilizationCalculator.compute(
+                pool, List.of(Ipv6Cidr.parse("2001:db8:1::/64")));
+        // one /64 out of /48 = 2^64 / 2^80 = 1/2^16
+        assertThat(oneRack.allocatedAddressCount())
+                .isEqualByComparingTo(BigInteger.ONE.shiftLeft(64));
+        assertThat(oneRack.utilizationPercent()).isCloseTo(100.0 / 65536.0, within(0.0001));
+        assertThat(oneRack.largestFreeBlockPrefixLength()).isEqualTo(49);
     }
 }
