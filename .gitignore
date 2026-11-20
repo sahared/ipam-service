@@ -10,3 +10,7 @@ target/
 *.log
 .jqwik-database
 .mvn/wrapper/maven-wrapper.jar
+infra/node_modules/
+infra/cdk.out/
+infra/dist/
+infra/.cdk.staging/

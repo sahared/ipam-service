@@ -1,3 +1,4 @@
+# Multi-stage build for the Spring Boot IPAM service (ECS / local compose).
 FROM maven:3.9.9-eclipse-temurin-21 AS build
 WORKDIR /workspace
 COPY pom.xml .
@@ -10,6 +11,9 @@ RUN mvn -q -pl service -am -DskipTests package
 
 FROM eclipse-temurin:21-jre
 WORKDIR /app
+RUN groupadd --system ipam && useradd --system --gid ipam --home-dir /app --shell /usr/sbin/nologin ipam
 COPY --from=build /workspace/service/target/ipam-service-*.jar /app/app.jar
+RUN chown ipam:ipam /app/app.jar
+USER ipam
 EXPOSE 8080
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]

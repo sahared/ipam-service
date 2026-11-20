@@ -5,3 +5,9 @@
 docker/
 docs/
 README.md
+infra/node_modules/
+infra/cdk.out/
+infra/dist/
+**/.DS_Store
+*.log
+.github/
