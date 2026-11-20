@@ -16,8 +16,16 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | Pluggable locking strategies + concurrency stress + benchmark | Week 4 — shipped |
 | Audit log, utilization / fragmentation, Micrometer + Prometheus, compose demo | Week 5 — shipped |
 | Buddy allocator + pluggable allocation strategy + fragmentation benchmark | Stretch — shipped |
-| IPv6 CIDR math + end-to-end pools/allocations (single-family pools) | This PR |
+| IPv6 CIDR math + end-to-end pools/allocations (single-family pools) | Shipped |
+| Picocli CLI client (`cli` module) | This PR |
 | Optional CDK | Later |
+
+## Modules
+
+| Module | Artifact | Role |
+| --- | --- | --- |
+| `service/` | `ipam-service` | Spring Boot REST API |
+| `cli/` | `ipam-cli` | Picocli CLI that calls the REST API (no local allocation logic) |
 
 ## Requirements
 
@@ -38,6 +46,7 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | `IPAM_LOCKING_STRATEGY` | `advisory` | `advisory` \| `pessimistic` \| `optimistic` |
 | `IPAM_LOCKING_OPTIMISTIC_MAX_RETRIES` | `64` | Cap on GiST-conflict retries (optimistic only) |
 | `IPAM_ALLOCATOR_STRATEGY` | `first-fit` | `first-fit` \| `buddy` |
+| `IPAM_BASE_URL` | `http://localhost:8080` | CLI default base URL (`--base-url`) |
 
 Mutating endpoints (`POST`, `DELETE`) require header `X-API-Key`. `GET` is open for local demo convenience. Actuator (`/actuator/*`) is open for scrape.
 
@@ -85,7 +94,7 @@ When pool utilization crosses **80%**, the service increments `ipam_pool_utiliza
 
 ## Schema highlights
 
-Flyway migrations under `src/main/resources/db/migration/`:
+Flyway migrations under `service/src/main/resources/db/migration/`:
 
 1. `btree_gist` extension
 2. `pool` — hierarchy (`parent_id`), `cidr`, `name`, `version`, `cooldown_seconds` (default 0), sibling GiST exclusion
@@ -102,7 +111,7 @@ Flyway migrations under `src/main/resources/db/migration/`:
 Start Postgres 16 with a database/user matching the env vars above, then:
 
 ```bash
-mvn spring-boot:run
+mvn -pl service spring-boot:run
 ```
 
 ### Full observability stack
@@ -188,13 +197,70 @@ curl -sS -X POST http://localhost:8080/v1/pools/<pool-uuid>/allocations \
   -d '{"prefixLength":64,"owner":"rack-a"}'
 ```
 
+## CLI client
+
+The `cli` module is a thin HTTP client (Java 21 `HttpClient` + picocli). It does **not** reimplement allocation — every command hits the running REST API.
+
+### Build
+
+```bash
+mvn -pl cli -am package -DskipTests
+# shaded jar:
+java -jar cli/target/ipam-cli-0.1.0-SNAPSHOT.jar --help
+```
+
+Global flags (also via env):
+
+| Flag | Env | Default |
+| --- | --- | --- |
+| `--base-url` | `IPAM_BASE_URL` | `http://localhost:8080` |
+| `--api-key` | `IPAM_API_KEY` | `dev-api-key-change-me` |
+| `--format` / `-f` | — | `text` (`json` also supported) |
+
+HTTP errors print the status and body to stderr and exit with code `1`.
+
+### Example session
+
+With the service running on `:8080`:
+
+```bash
+export IPAM_API_KEY=dev-api-key-change-me
+alias ipam='java -jar cli/target/ipam-cli-0.1.0-SNAPSHOT.jar'
+
+# Create root pool
+ipam pool create --name fabric-root --cidr 10.0.0.0/8 --format json
+# → note the pool id from the response
+
+POOL=<pool-uuid>
+
+# Allocate by size (Idempotency-Key supported)
+ipam allocate --pool "$POOL" --prefix-length 26 --owner team-net \
+  --reason "leaf" --ticket NET-1 --idempotency-key leaf-1
+
+# Allocate exact CIDR
+ipam allocate --pool "$POOL" --cidr 10.0.1.0/26 --owner team-net -k leaf-exact
+
+# Free blocks, lookup, audit
+ipam free-blocks "$POOL"
+ipam lookup --ip 10.0.1.10
+ipam audit pool "$POOL" --limit 20
+
+# Release
+ipam release <allocation-uuid>
+```
+
+Commands: `pool create|get`, `allocate`, `release`, `lookup`, `free-blocks`, `audit pool|allocation`.
+
 ## Tests
 
 ```bash
-mvn test
+mvn test                  # service (Testcontainers) + cli (WireMock)
+mvn -pl cli test          # CLI only — no Docker required
+mvn -pl service test      # REST service only
 ```
 
 - Unit + jqwik property tests for the CIDR library (IPv4 + IPv6), first-fit gap walker, and buddy allocator
+- CLI WireMock tests for create/allocate/release/lookup/free-blocks/audit + nonzero exit on HTTP errors
 - Unit tests for utilization / fragmentation math (`BigInteger` for IPv6)
 - Testcontainers PostgreSQL integration tests:
   - GiST exclusion rejects overlapping inserts
@@ -211,16 +277,16 @@ mvn test
 Stress / benchmark only:
 
 ```bash
-mvn -Dtest='*ConcurrencyStressTest' test
-mvn -Dtest=LockingBenchmarkTest test
-mvn -Dtest=AllocatorFragmentationBenchmarkTest test
+mvn -pl service -Dtest='*ConcurrencyStressTest' test
+mvn -pl service -Dtest=LockingBenchmarkTest test
+mvn -pl service -Dtest=AllocatorFragmentationBenchmarkTest test
 ```
 
-Docker must be available for the integration tests. Surefire sets `DOCKER_API_VERSION=1.44` for Docker Engine 29+ compatibility.
+Docker must be available for the service integration tests. Surefire sets `DOCKER_API_VERSION=1.44` for Docker Engine 29+ compatibility. CLI tests use WireMock only.
 
 ## CIDR module
 
-Package: [`com.sahared.ipam.cidr`](src/main/java/com/sahared/ipam/cidr)
+Package: [`com.sahared.ipam.cidr`](service/src/main/java/com/sahared/ipam/cidr)
 
 | Type | Role |
 | --- | --- |
