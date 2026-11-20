@@ -19,8 +19,8 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | Audit log, utilization / fragmentation, Micrometer + Prometheus, compose demo | Week 5 — shipped |
 | Buddy allocator + pluggable allocation strategy + fragmentation benchmark | Stretch — shipped |
 | IPv6 CIDR math + end-to-end pools/allocations (single-family pools) | Shipped |
-| Picocli CLI client (`cli` module) | This PR |
-| Optional CDK | Later |
+| Picocli CLI client (`cli` module) | Shipped |
+| AWS CDK (ECS Fargate + RDS + ALB) | Stretch — shipped ([`docs/aws-deploy.md`](docs/aws-deploy.md)) |
 
 ## Modules
 
@@ -28,6 +28,7 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | --- | --- | --- |
 | `service/` | `ipam-service` | Spring Boot REST API |
 | `cli/` | `ipam-cli` | Picocli CLI that calls the REST API (no local allocation logic) |
+| `infra/` | CDK (TypeScript) | Optional ECS Fargate + RDS + ALB deploy |
 
 ## Requirements
 
@@ -315,6 +316,14 @@ Pluggable service wiring: `com.sahared.ipam.allocator` (`AllocationAlgorithm`,
 
 IPv6 usage notes: [`docs/ipv6.md`](docs/ipv6.md).
 
-## Roadmap (later)
+## AWS deploy (CDK stretch)
 
-Optional AWS CDK (ECS + RDS).
+Optional ECS Fargate + RDS PostgreSQL stack under [`infra/`](infra/). Runbook: [`docs/aws-deploy.md`](docs/aws-deploy.md).
+
+```bash
+cd infra && npm ci && npx cdk synth    # no AWS account required
+cd infra && npx cdk deploy             # credentials + Docker + bootstrap
+cd infra && npx cdk destroy            # teardown — watch costs while running
+```
+
+Local `docker compose up --build` is unchanged.

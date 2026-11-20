@@ -4,7 +4,7 @@
 | --- | --- |
 | **Title** | Fabric IPAM: strongly consistent non-overlapping CIDR allocation |
 | **Authors** | Sahared (portfolio) |
-| **Status** | Implemented (Weeks 1–5 + buddy + IPv6 + CLI); CDK optional stretch |
+| **Status** | Implemented (Weeks 1–5 + buddy + IPv6 + CLI + CDK stretch) |
 | **Audience** | NFE / Amazon interview prep; reviewers of the `ipam-service` portfolio |
 | **Related** | Project store research brief · [`locking-benchmark.md`](locking-benchmark.md) · [`allocator-benchmark.md`](allocator-benchmark.md) · [`observability.md`](observability.md) · [`ipv6.md`](ipv6.md) |
 | **Framing** | Design is **inspired by** public [AWS VPC IPAM](https://docs.aws.amazon.com/vpc/latest/ipam/how-it-works-ipam.html) semantics — **not** a claim about AWS internal data-center IPAM (AWS does not publish that). |
@@ -378,7 +378,7 @@ Use only figures from measured harnesses / shipped tests:
 | Pluggable locks + stress + locking benchmark | Shipped |
 | Audit, utilization, Prometheus/Grafana compose | Shipped |
 | Picocli CLI module (REST-only client) | Shipped |
-| AWS CDK (ECS + RDS) | Optional stretch |
+| AWS CDK (ECS Fargate + RDS + ALB) | Stretch — shipped (`infra/`, `docs/aws-deploy.md`) |
 
 **Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL 16+ · API key auth · per-pool cooldown default 0 · default advisory lock · default first-fit allocator.
 
