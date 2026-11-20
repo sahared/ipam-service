@@ -1,6 +1,7 @@
 package com.sahared.ipam.pool;
 
 import com.sahared.ipam.utilization.PoolUtilization;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.util.UUID;
 
@@ -33,11 +34,11 @@ public record PoolResponse(
     }
 
     public record UtilizationView(
-            long poolAddressCount,
-            long allocatedAddressCount,
-            long freeAddressCount,
+            BigInteger poolAddressCount,
+            BigInteger allocatedAddressCount,
+            BigInteger freeAddressCount,
             double utilizationPercent,
-            long largestFreeBlockAddresses,
+            BigInteger largestFreeBlockAddresses,
             Integer largestFreeBlockPrefixLength,
             String largestFreeBlockCidr,
             double fragmentationIndex) {

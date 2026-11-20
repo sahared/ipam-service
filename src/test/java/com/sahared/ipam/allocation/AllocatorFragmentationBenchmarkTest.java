@@ -198,7 +198,7 @@ class AllocatorFragmentationBenchmarkTest {
                     releases,
                     live.size(),
                     util.utilizationPercent(),
-                    util.largestFreeBlockAddresses(),
+                    util.largestFreeBlockAddresses().longValueExact(),
                     util.largestFreeBlockPrefixLength(),
                     util.fragmentationIndex(),
                     largeOk,
@@ -254,7 +254,7 @@ class AllocatorFragmentationBenchmarkTest {
                 released.size(),
                 ok,
                 ok == 0 ? 1 : 0,
-                util.largestFreeBlockAddresses(),
+                util.largestFreeBlockAddresses().longValueExact(),
                 util.fragmentationIndex());
     }
 

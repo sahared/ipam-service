@@ -2,7 +2,8 @@ package com.sahared.ipam.pool;
 
 import com.sahared.ipam.audit.AuditEventType;
 import com.sahared.ipam.audit.AuditService;
-import com.sahared.ipam.cidr.Ipv4Cidr;
+import com.sahared.ipam.cidr.Cidrs;
+import com.sahared.ipam.cidr.IpFamily;
 import com.sahared.ipam.web.ApiException;
 import java.util.UUID;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -23,8 +24,8 @@ public class PoolService {
 
     @Transactional
     public Pool create(CreatePoolRequest request) {
-        Ipv4Cidr cidr = Ipv4Cidr.parse(request.cidr());
-        String normalized = cidr.toString();
+        Cidrs.ParsedCidr cidr = Cidrs.parse(request.cidr());
+        String normalized = cidr.normalized();
         int cooldown = request.cooldownSeconds() == null ? 0 : request.cooldownSeconds();
 
         UUID parentId = request.parentId();
@@ -34,7 +35,8 @@ public class PoolService {
                             HttpStatus.NOT_FOUND,
                             "Parent not found",
                             "No pool with id " + parentId));
-            Ipv4Cidr parentCidr = Ipv4Cidr.parse(parent.cidr());
+            Cidrs.ParsedCidr parentCidr = Cidrs.parse(parent.cidr());
+            rejectMixedFamily(parentCidr.family(), cidr.family(), parent.cidr(), normalized);
             if (!parentCidr.contains(cidr)) {
                 throw new ApiException(
                         HttpStatus.UNPROCESSABLE_ENTITY,
@@ -82,5 +84,23 @@ public class PoolService {
                         HttpStatus.NOT_FOUND,
                         "Pool not found",
                         "No pool with id " + id));
+    }
+
+    public static void rejectMixedFamily(
+            IpFamily poolFamily, IpFamily requestedFamily, String poolCidr, String requested) {
+        if (poolFamily != requestedFamily) {
+            throw new ApiException(
+                    HttpStatus.UNPROCESSABLE_ENTITY,
+                    "Address family mismatch",
+                    "Requested "
+                            + requestedFamily
+                            + " CIDR "
+                            + requested
+                            + " cannot be used with "
+                            + poolFamily
+                            + " pool "
+                            + poolCidr
+                            + " (mixed families in one pool are not supported)");
+        }
     }
 }

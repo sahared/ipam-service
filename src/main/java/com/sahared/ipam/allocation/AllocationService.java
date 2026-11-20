@@ -3,14 +3,17 @@ package com.sahared.ipam.allocation;
 import com.sahared.ipam.allocator.AllocationAlgorithm;
 import com.sahared.ipam.audit.AuditEventType;
 import com.sahared.ipam.audit.AuditService;
+import com.sahared.ipam.cidr.Cidrs;
 import com.sahared.ipam.cidr.FirstFitGapWalker;
-import com.sahared.ipam.cidr.Ipv4Address;
+import com.sahared.ipam.cidr.IpFamily;
 import com.sahared.ipam.cidr.Ipv4Cidr;
+import com.sahared.ipam.cidr.Ipv6Cidr;
 import com.sahared.ipam.locking.AllocationLockStrategy;
 import com.sahared.ipam.locking.OptimisticLockStrategy;
 import com.sahared.ipam.metrics.IpamMetrics;
 import com.sahared.ipam.pool.Pool;
 import com.sahared.ipam.pool.PoolRepository;
+import com.sahared.ipam.pool.PoolService;
 import com.sahared.ipam.utilization.UtilizationService;
 import com.sahared.ipam.web.ApiException;
 import java.time.Clock;
@@ -135,18 +138,18 @@ public class AllocationService {
     private AllocateResult allocateOptimisticBySize(
             Pool pool, CreateAllocationRequest request, String key) {
         int maxAttempts = lockStrategy.maxExclusionRetries();
-        Set<Ipv4Cidr> skipped = new LinkedHashSet<>();
+        Set<String> skipped = new LinkedHashSet<>();
         ExclusionConflictException lastConflict = null;
 
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                Set<Ipv4Cidr> skipSnapshot = Set.copyOf(skipped);
+                Set<String> skipSnapshot = Set.copyOf(skipped);
                 return transactionTemplate.execute(status -> lockStrategy.withPoolLock(
                         pool.id(),
                         () -> allocateOptimisticAttempt(pool, request, key, skipSnapshot)));
             } catch (ExclusionConflictException ex) {
                 lastConflict = ex;
-                skipped.add(Ipv4Cidr.parse(ex.cidr()));
+                skipped.add(ex.cidr());
                 if (attempt < maxAttempts) {
                     OptimisticLockStrategy.backoffBeforeRetry(attempt);
                 }
@@ -168,7 +171,7 @@ public class AllocationService {
             Pool pool,
             CreateAllocationRequest request,
             String key,
-            Set<Ipv4Cidr> skipped) {
+            Set<String> skipped) {
         Instant now = clock.instant();
         allocationRepository.expireCooldown(pool.id(), now);
 
@@ -332,17 +335,23 @@ public class AllocationService {
     public List<FreeBlockResponse> freeBlocks(UUID poolId) {
         Pool pool = requirePool(poolId);
         allocationRepository.expireCooldown(poolId, clock.instant());
+        List<String> occupying = allocationRepository.findOccupyingCidrs(poolId);
+        if (Cidrs.familyOfCidr(pool.cidr()) == IpFamily.IPV6) {
+            Ipv6Cidr poolCidr = Ipv6Cidr.parse(pool.cidr());
+            List<Ipv6Cidr> occupied = occupying.stream().map(Ipv6Cidr::parse).toList();
+            return FirstFitGapWalker.freeRanges(poolCidr, occupied).stream()
+                    .map(FreeBlockResponse::from)
+                    .toList();
+        }
         Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
-        List<Ipv4Cidr> occupied = allocationRepository.findOccupyingCidrs(poolId).stream()
-                .map(Ipv4Cidr::parse)
-                .toList();
+        List<Ipv4Cidr> occupied = occupying.stream().map(Ipv4Cidr::parse).toList();
         return FirstFitGapWalker.freeRanges(poolCidr, occupied).stream()
                 .map(FreeBlockResponse::from)
                 .toList();
     }
 
     public Optional<Allocation> findByIp(String ip) {
-        Ipv4Address.parse(ip);
+        Cidrs.normalizeAddress(ip);
         return allocationRepository.findActiveByIp(ip.trim());
     }
 
@@ -351,9 +360,11 @@ public class AllocationService {
     }
 
     private String resolveExactCidr(Pool pool, String cidrText) {
-        Ipv4Cidr requested = Ipv4Cidr.parse(cidrText);
-        Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
-        String normalized = requested.toString();
+        Cidrs.ParsedCidr poolCidr = Cidrs.parse(pool.cidr());
+        Cidrs.ParsedCidr requested = Cidrs.parse(cidrText);
+        PoolService.rejectMixedFamily(
+                poolCidr.family(), requested.family(), pool.cidr(), requested.normalized());
+        String normalized = requested.normalized();
         if (!poolCidr.contains(requested)) {
             throw new ApiException(
                     HttpStatus.UNPROCESSABLE_ENTITY,
@@ -364,28 +375,63 @@ public class AllocationService {
         return normalized;
     }
 
-    private String resolveBySize(Pool pool, int prefixLength, Set<Ipv4Cidr> skipped) {
+    private String resolveBySize(Pool pool, int prefixLength, Set<String> skipped) {
+        IpFamily family = Cidrs.familyOfCidr(pool.cidr());
+        int maxPrefix = family.maxPrefixLength();
+        if (family == IpFamily.IPV6) {
+            Ipv6Cidr poolCidr = Ipv6Cidr.parse(pool.cidr());
+            if (prefixLength < poolCidr.prefixLength() || prefixLength > maxPrefix) {
+                throw new ApiException(
+                        HttpStatus.UNPROCESSABLE_ENTITY,
+                        "Invalid prefix length",
+                        "prefixLength must be in ["
+                                + poolCidr.prefixLength()
+                                + ", "
+                                + maxPrefix
+                                + "] for IPv6 pool");
+            }
+            List<Ipv6Cidr> occupied = allocationRepository.findOccupyingCidrs(pool.id()).stream()
+                    .map(Ipv6Cidr::parse)
+                    .toList();
+            Set<Ipv6Cidr> skipCidrs = skipped.stream().map(Ipv6Cidr::parse).collect(
+                    java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+            return allocationAlgorithm
+                    .findFree(poolCidr, occupied, prefixLength, skipCidrs)
+                    .map(Ipv6Cidr::toString)
+                    .orElseThrow(() -> exhausted(pool, prefixLength));
+        }
+
         Ipv4Cidr poolCidr = Ipv4Cidr.parse(pool.cidr());
-        if (prefixLength < poolCidr.prefixLength() || prefixLength > 32) {
+        if (prefixLength < poolCidr.prefixLength() || prefixLength > maxPrefix) {
             throw new ApiException(
                     HttpStatus.UNPROCESSABLE_ENTITY,
                     "Invalid prefix length",
-                    "prefixLength must be in [" + poolCidr.prefixLength() + ", 32]");
+                    "prefixLength must be in ["
+                            + poolCidr.prefixLength()
+                            + ", "
+                            + maxPrefix
+                            + "]");
         }
         List<Ipv4Cidr> occupied = allocationRepository.findOccupyingCidrs(pool.id()).stream()
                 .map(Ipv4Cidr::parse)
                 .toList();
+        Set<Ipv4Cidr> skipCidrs = skipped.stream().map(Ipv4Cidr::parse).collect(
+                java.util.stream.Collectors.toCollection(LinkedHashSet::new));
         return allocationAlgorithm
-                .findFree(poolCidr, occupied, prefixLength, skipped)
+                .findFree(poolCidr, occupied, prefixLength, skipCidrs)
                 .map(Ipv4Cidr::toString)
-                .orElseThrow(() -> new ApiException(
-                        HttpStatus.UNPROCESSABLE_ENTITY,
-                        "Pool exhausted",
-                        "No free aligned /" + prefixLength + " block in pool "
-                                + pool.cidr()
-                                + " (allocator="
-                                + allocationAlgorithm.type().configValue()
-                                + ")"));
+                .orElseThrow(() -> exhausted(pool, prefixLength));
+    }
+
+    private ApiException exhausted(Pool pool, int prefixLength) {
+        return new ApiException(
+                HttpStatus.UNPROCESSABLE_ENTITY,
+                "Pool exhausted",
+                "No free aligned /" + prefixLength + " block in pool "
+                        + pool.cidr()
+                        + " (allocator="
+                        + allocationAlgorithm.type().configValue()
+                        + ")");
     }
 
     private Pool requirePool(UUID poolId) {

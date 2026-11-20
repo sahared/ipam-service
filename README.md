@@ -1,6 +1,6 @@
 # ipam-service
 
-Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 subnets from hierarchical pools.
+Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 and IPv6 subnets from hierarchical pools.
 
 Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate by size or CIDR, strong consistency) — not a claim about AWS internal fabric IPAM.
 
@@ -15,7 +15,8 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | Allocate-by-size (first-fit), release + cooldown, idempotency, free-blocks | Week 3 — shipped |
 | Pluggable locking strategies + concurrency stress + benchmark | Week 4 — shipped |
 | Audit log, utilization / fragmentation, Micrometer + Prometheus, compose demo | Week 5 — shipped |
-| Buddy allocator + pluggable allocation strategy + fragmentation benchmark | Stretch — this PR |
+| Buddy allocator + pluggable allocation strategy + fragmentation benchmark | Stretch — shipped |
+| IPv6 CIDR math + end-to-end pools/allocations (single-family pools) | This PR |
 | Optional CDK | Later |
 
 ## Requirements
@@ -164,8 +165,28 @@ Provide **exactly one** of `cidr` or `prefixLength` on allocate. Retries with th
 Conflict / validation:
 
 - **409** — overlapping allocation, sibling pool, or optimistic retry exhaustion
-- **422** — CIDR outside pool / invalid prefix / pool exhausted
+- **422** — CIDR outside pool / invalid prefix / pool exhausted / **address family mismatch**
 - **401** — missing/invalid API key on writes
+
+### IPv6
+
+Same endpoints as IPv4. Pools are **single-family** (no dual-stack in one pool).
+Utilization address counts use `BigInteger` so `/64` (`2^64`) does not overflow.
+Allocators never materialize huge address sets — see [`docs/ipv6.md`](docs/ipv6.md).
+
+```bash
+# IPv6 root pool + rack /64
+curl -sS -X POST http://localhost:8080/v1/pools \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $IPAM_API_KEY" \
+  -d '{"name":"dc1-v6","cidr":"2001:db8:a::/48"}'
+
+curl -sS -X POST http://localhost:8080/v1/pools/<pool-uuid>/allocations \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: $IPAM_API_KEY" \
+  -H "Idempotency-Key: rack-1" \
+  -d '{"prefixLength":64,"owner":"rack-a"}'
+```
 
 ## Tests
 
@@ -173,12 +194,13 @@ Conflict / validation:
 mvn test
 ```
 
-- Unit + jqwik property tests for the CIDR library, first-fit gap walker, and buddy allocator
-- Unit tests for utilization / fragmentation math
+- Unit + jqwik property tests for the CIDR library (IPv4 + IPv6), first-fit gap walker, and buddy allocator
+- Unit tests for utilization / fragmentation math (`BigInteger` for IPv6)
 - Testcontainers PostgreSQL integration tests:
   - GiST exclusion rejects overlapping inserts
   - Allocate-by-CIDR and allocate-by-size (first-fit default)
   - Buddy allocate-by-size + release coalesce (`BuddyAllocatorIntegrationTest`)
+  - **IPv6** rack-style `/64` allocate, free-blocks, who-owns, mixed-family 422 (`Ipv6AllocationIntegrationTest`)
   - Release + per-pool cooldown
   - Idempotent retry
   - Free-blocks listing
@@ -196,16 +218,17 @@ mvn -Dtest=AllocatorFragmentationBenchmarkTest test
 
 Docker must be available for the integration tests. Surefire sets `DOCKER_API_VERSION=1.44` for Docker Engine 29+ compatibility.
 
-## IPv4 CIDR module
+## CIDR module
 
 Package: [`com.sahared.ipam.cidr`](src/main/java/com/sahared/ipam/cidr)
 
 | Type | Role |
 | --- | --- |
-| `Ipv4Address` | Dotted-quad parse/format; unsigned compare / add / subtract |
-| `Ipv4Cidr` | Network CIDR math (alignment, containment, gap primitives) |
-| `FirstFitGapWalker` | First-fit allocate-by-size over occupied blocks |
-| `BuddyAllocator` | Power-of-two buddy split / coalesce allocate-by-size |
+| `Ipv4Address` / `Ipv6Address` | Host parse/format; unsigned compare / add / subtract |
+| `Ipv4Cidr` / `Ipv6Cidr` | Network CIDR math (alignment, containment, buddy, gap primitives) |
+| `Cidrs` / `IpFamily` | Family detection + shared parse helpers |
+| `FirstFitGapWalker` | First-fit allocate-by-size (IPv4 + IPv6 overloads) |
+| `BuddyAllocator` | Power-of-two buddy split / coalesce (IPv4 + IPv6) |
 | `InvalidCidrException` | Invalid syntax, prefix, or host bits set |
 
 ```java
@@ -214,13 +237,15 @@ Optional<Ipv4Cidr> next = FirstFitGapWalker.findFirstFit(
         pool, List.of(Ipv4Cidr.parse("10.0.0.0/26")), 26);
 // → 10.0.0.64/26
 
-Optional<Ipv4Cidr> buddy = BuddyAllocator.findFit(
-        pool, List.of(Ipv4Cidr.parse("10.0.0.0/25")), 26);
-// → 10.0.0.128/26 (split upper free /25)
+Ipv6Cidr v6 = Ipv6Cidr.parse("2001:db8:a::/48");
+Optional<Ipv6Cidr> rack = FirstFitGapWalker.findFirstFit(v6, List.of(), 64);
+// → 2001:db8:a::/64
 ```
 
 Pluggable service wiring: `com.sahared.ipam.allocator` (`AllocationAlgorithm`,
 `first-fit` \| `buddy` via `IPAM_ALLOCATOR_STRATEGY`).
+
+IPv6 usage notes: [`docs/ipv6.md`](docs/ipv6.md).
 
 ## Roadmap (later)
 
