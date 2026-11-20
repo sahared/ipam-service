@@ -1,10 +1,19 @@
 # ipam-service
 
+[![ci](https://github.com/sahared/ipam-service/actions/workflows/ci.yml/badge.svg)](https://github.com/sahared/ipam-service/actions/workflows/ci.yml)
+[![cdk-synth](https://github.com/sahared/ipam-service/actions/workflows/cdk-synth.yml/badge.svg)](https://github.com/sahared/ipam-service/actions/workflows/cdk-synth.yml)
+
 Fabric IPAM — a portfolio REST service that allocates non-overlapping IPv4 and IPv6 subnets from hierarchical pools.
 
 Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate by size or CIDR, strong consistency) — not a claim about AWS internal fabric IPAM.
 
-**Design document:** [`docs/design.md`](docs/design.md) — Amazon-style narrative (problem, API, GiST exclusion, locking/allocator benchmarks, CAP, interview FAQ).
+| Doc | Purpose |
+| --- | --- |
+| [`docs/design.md`](docs/design.md) | Amazon-style design narrative (problem, API, GiST exclusion, locking/allocator benchmarks, CAP, interview FAQ) |
+| [`docs/resume-bullets.md`](docs/resume-bullets.md) | Resume bullets with **measured** throughput / fragmentation / stress numbers |
+| [`docs/locking-benchmark.md`](docs/locking-benchmark.md) · [`docs/allocator-benchmark.md`](docs/allocator-benchmark.md) | Benchmark sources of truth |
+| [`load/`](load/) | k6 allocate-by-size load script against a running base URL |
+| [`docs/aws-deploy.md`](docs/aws-deploy.md) | Optional CDK (ECS Fargate + RDS) runbook |
 
 **Stack (locked):** Java 21 · Spring Boot · Spring JDBC + Flyway · PostgreSQL `cidr` + GiST `EXCLUDE` · API key auth · per-pool cooldown default `0` · pluggable locks (default **advisory**) · pluggable allocate-by-size (default **first-fit**, optional **buddy**) · Micrometer + Prometheus · AWS CDK stretch only.
 
@@ -254,10 +263,32 @@ ipam release <allocation-uuid>
 
 Commands: `pool create|get`, `allocate`, `release`, `lookup`, `free-blocks`, `audit pool|allocation`.
 
+## CI
+
+GitHub Actions:
+
+| Workflow | When | What |
+| --- | --- | --- |
+| [`ci.yml`](.github/workflows/ci.yml) | PRs + pushes to `main` | `mvn test` for the reactor (`service` + `cli`); Docker for Testcontainers; excludes `@Tag("benchmark")` for CI time |
+| [`cdk-synth.yml`](.github/workflows/cdk-synth.yml) | Changes under `infra/` / Dockerfile | `npx cdk synth` (no AWS account) |
+
+## Load (k6)
+
+HTTP allocate load against a **running** instance — see [`load/README.md`](load/README.md):
+
+```bash
+# after creating a pool with free space:
+k6 run -e IPAM_BASE_URL=http://localhost:8080 \
+       -e IPAM_API_KEY=dev-api-key-change-me \
+       -e IPAM_POOL_ID=<pool-uuid> \
+       load/allocate.js
+```
+
 ## Tests
 
 ```bash
-mvn test                  # service (Testcontainers) + cli (WireMock)
+mvn test                  # service (Testcontainers) + cli (WireMock); includes benchmarks
+mvn test -DexcludedGroups=benchmark   # same as CI
 mvn -pl cli test          # CLI only — no Docker required
 mvn -pl service test      # REST service only
 ```
