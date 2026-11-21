@@ -10,6 +10,7 @@ Design is **inspired by** public AWS VPC IPAM semantics (nested pools, allocate 
 | Doc | Purpose |
 | --- | --- |
 | [`docs/design.md`](docs/design.md) | Amazon-style design narrative (problem, API, GiST exclusion, locking/allocator benchmarks, CAP, interview FAQ) |
+| [`docs/demo-walkthrough.md`](docs/demo-walkthrough.md) | ~15–20 min interview demo (compose, CLI, allocate/release, metrics) |
 | [`docs/resume-bullets.md`](docs/resume-bullets.md) | Resume bullets with **measured** throughput / fragmentation / stress numbers |
 | [`docs/locking-benchmark.md`](docs/locking-benchmark.md) · [`docs/allocator-benchmark.md`](docs/allocator-benchmark.md) | Benchmark sources of truth |
 | [`load/`](load/) | k6 allocate-by-size load script against a running base URL |
